@@ -65,7 +65,6 @@ cmake -G Ninja -S "$GITHUB_WORKSPACE" -B build/control \
 -DCMAKE_CXX_FLAGS=" \
 -I ${XRSDK_REAL_HEADERS} \
 -I ${MOCK_DIR} \
--I ${MOCK_DIR}/devicesettings \
 -I ${HEADERS_DIR} \
 -I ${HEADERS_DIR}/rdk/iarmbus \
 -I ${HEADERS_DIR}/rdk/iarmmgrs-hal \

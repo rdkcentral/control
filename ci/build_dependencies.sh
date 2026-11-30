@@ -112,7 +112,6 @@ echo "Creating stub headers"
 HEADERS_DIR="$GITHUB_WORKSPACE/ci/headers"
 mkdir -p "${HEADERS_DIR}"
 mkdir -p "${HEADERS_DIR}/rdk/iarmbus"
-mkdir -p "${HEADERS_DIR}/rdk/ds"
 mkdir -p "${HEADERS_DIR}/rdk/iarmmgrs-hal"
 
 # Stage rdkversion.h before building xr-voice-sdk.
@@ -206,8 +205,8 @@ void __stub_placeholder(void) {}
 STUB_EOF
 
 # Build stub .so files for libraries still linked in CI.
-# nopoll and dshalcli are factory-only but still linked unconditionally.
-for lib in rdkversion IARMBus ds nopoll dshalcli rfcapi secure_wrapper evdev; do
+# nopoll is factory-only but still linked unconditionally.
+for lib in rdkversion IARMBus nopoll rfcapi secure_wrapper evdev; do
     gcc -shared -fPIC -o "${STUB_LIB_DIR}/lib${lib}.so" /tmp/stub.c
 done
 

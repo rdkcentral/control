@@ -113,10 +113,6 @@ include_directories( ${CMAKE_CURRENT_BINARY_DIR}
                      ${CMAKE_SYSROOT}/usr/include/nopoll
                      ${CMAKE_SYSROOT}/usr/include/rdk/iarmmgrs-hal
                      ${CMAKE_SYSROOT}/usr/include/wdmp-c
-                     ${CMAKE_SYSROOT}/usr/include/rdk/ds
-                     ${CMAKE_SYSROOT}/usr/include/rdk/ds-rpc
-                     ${CMAKE_SYSROOT}/usr/include/rdk/ds-hal
-                     ${CMAKE_SYSROOT}/usr/include/rdk/halif/ds-hal
                      ${CMAKE_SYSROOT}/usr/include/WPEFramework
                      ${CMAKE_SYSROOT}/usr/include/breakpad
                    )

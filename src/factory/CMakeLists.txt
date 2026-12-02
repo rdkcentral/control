@@ -28,9 +28,6 @@ include_directories(
    .
    iarm
    thunder
-   ${CMAKE_SYSROOT}/usr/include/rdk/ds
-   ${CMAKE_SYSROOT}/usr/include/rdk/ds-rpc
-   ${CMAKE_SYSROOT}/usr/include/rdk/ds-hal
 )
 
 target_sources(ctrlm-fta PRIVATE

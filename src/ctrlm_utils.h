@@ -260,9 +260,14 @@ uint64_t ctrlm_timestamp_get_ms(void);
 
 ctrlm_fmr_alarm_level_t ctrlm_utils_str_to_fmr_level(const std::string &level);
 ctrlm_rcu_wakeup_config_t ctrlm_utils_str_to_wakeup_config(const std::string &wakeup_config);
-int ctrlm_utils_custom_key_str_to_array(const std::string &custom_keys, int *custom_list);
+// Parses a comma-separated list of key codes (0-65535) into custom_list.
+// Returns the number of keys parsed, or -1 if the list is malformed or has more than capacity entries.
+int ctrlm_utils_custom_key_str_to_array(const std::string &custom_keys, int *custom_list, int capacity);
 
 bool ctrlm_utils_is_valid_uuid(const std::string &uuid);
+
+// Returns true if name is a single path component: not empty, not "." or "..", and without '/'.
+bool ctrlm_utils_is_bare_filename(const std::string &name);
 
 #ifdef __cplusplus
 }

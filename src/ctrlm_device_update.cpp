@@ -25,6 +25,9 @@
 #include <semaphore.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
 #include "libIBus.h"
 #include "ctrlm.h"
 #include "ctrlm_log.h"
@@ -1020,6 +1023,10 @@ gboolean ctrlm_device_update_image_info_get(const std::string &filename, ctrlm_d
       XLOGD_ERROR("Missing File Name");
       return false;
    }
+   if(!ctrlm_utils_is_bare_filename(image_info->file_name_image)) {
+      XLOGD_ERROR("Invalid File Name <%s>", image_info->file_name_image.c_str());
+      return false;
+   }
 
    //TODO Check to make sure image file exists and CRC matches
 
@@ -1499,9 +1506,22 @@ gpointer ctrlm_device_update_thread(gpointer param) {
 
             XLOGD_INFO("Opening image file <%s>", file_path_image.c_str());
 
-            session_info->fd = fopen(file_path_image.c_str(), "r");
+            // Never follow a symlink or open anything other than a regular file from the extraction directory
+            errno = 0;
+            int image_fd = open(file_path_image.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            struct stat image_stat;
+            if(image_fd < 0 || fstat(image_fd, &image_stat) != 0 || !S_ISREG(image_stat.st_mode)) {
+               int errsv = errno;
+               XLOGD_TELEMETRY("Unable to open image file <%s> <%s>", file_path_image.c_str(), (image_fd < 0) ? strerror(errsv) : "not a regular file");
+               if(image_fd >= 0) {
+                  close(image_fd);
+               }
+               break;
+            }
+            session_info->fd = fdopen(image_fd, "r");
             if(session_info->fd == NULL) {
                XLOGD_TELEMETRY("Unable to open image file <%s>", file_path_image.c_str());
+               close(image_fd);
                break;
             }
 
@@ -1701,28 +1721,32 @@ guint16 ctrlm_device_update_rf4ce_image_data_read(ctrlm_network_id_t network_id,
    }
    XLOGD_INFO("Controller id %u: Image id %u Offset %u Length %u", controller_id, image_id, offset, length);
 
-   // Read the data
-   if(offset >= session_info->offset_even && (offset + length) <= (session_info->offset_even + DEVICE_UPDATE_IMAGE_CHUNK_SIZE)) { // Data is in even chunk
-      safec_rc = memcpy_s(data, length, &session_info->chunk_even[offset - session_info->offset_even], length);
-      ERR_CHK(safec_rc);
-      qty_read = length;
-   } else if(offset >= session_info->offset_odd && (offset + length) <= (session_info->offset_odd + DEVICE_UPDATE_IMAGE_CHUNK_SIZE)) { // Data is in odd chunk
-      safec_rc = memcpy_s(data, length, &session_info->chunk_odd[offset - session_info->offset_odd], length);
-      ERR_CHK(safec_rc);
-      qty_read = length;
-   } else if(session_info->offset_odd  > session_info->offset_even && offset < session_info->offset_odd && (offset + length) > session_info->offset_even) { // Data crosses from even to odd
-      safec_rc = memcpy_s(data, length, &session_info->chunk_even[offset - session_info->offset_even], length);
-      ERR_CHK(safec_rc);
-      qty_read = length;
-   } else if(session_info->offset_even > session_info->offset_odd  && offset < session_info->offset_even  && (offset + length) > session_info->offset_odd)  { // Data crosses from odd to even
-      guint16 length_odd, length_even;
-      length_odd  = session_info->offset_even - offset;
-      length_even = length - length_odd;
-      //XLOGD_INFO("Odd to even crossing. length odd %u even %u", length_odd, length_even);
-      safec_rc = memcpy_s(data, length, &session_info->chunk_odd[offset - session_info->offset_odd], length_odd);
-      ERR_CHK(safec_rc);
-      safec_rc = memcpy_s(&data[length_odd], length, &session_info->chunk_even[0], length_even);
-      ERR_CHK(safec_rc);
+   // Read the data.  The two chunks always hold adjacent ranges of the image, so together they buffer
+   // [offset_low, offset_low + 2 * CHUNK).  Only serve requests that lie entirely inside that window.
+   guint32 offset_low  = MIN(session_info->offset_even, session_info->offset_odd);
+   guint32 offset_high = MAX(session_info->offset_even, session_info->offset_odd);
+   guint64 request_end = (guint64)offset + length;
+
+   if(offset_high - offset_low == DEVICE_UPDATE_IMAGE_CHUNK_SIZE &&
+      offset >= offset_low && request_end <= (guint64)offset_low + (2 * DEVICE_UPDATE_IMAGE_CHUNK_SIZE)) {
+      guint16 copied = 0;
+      while(copied < length) {
+         guint32 position = offset + copied;
+         const char *chunk;
+         guint32     chunk_offset;
+         if(position >= session_info->offset_even && (guint64)position < (guint64)session_info->offset_even + DEVICE_UPDATE_IMAGE_CHUNK_SIZE) {
+            chunk        = session_info->chunk_even;
+            chunk_offset = session_info->offset_even;
+         } else {
+            chunk        = session_info->chunk_odd;
+            chunk_offset = session_info->offset_odd;
+         }
+         guint32 index = position - chunk_offset;
+         guint16 piece = (guint16)MIN((guint32)(length - copied), DEVICE_UPDATE_IMAGE_CHUNK_SIZE - index);
+         safec_rc = memcpy_s(&data[copied], length - copied, &chunk[index], piece);
+         ERR_CHK(safec_rc);
+         copied += piece;
+      }
       qty_read = length;
    } else {
       XLOGD_INFO("Controller id %u: Data not found. offset odd <%u> even <%u> chunk size <%u> resume pending <%s>", controller_id, session_info->offset_odd, session_info->offset_even, DEVICE_UPDATE_IMAGE_CHUNK_SIZE, session_info->resume_pending ? "YES" : "NO");

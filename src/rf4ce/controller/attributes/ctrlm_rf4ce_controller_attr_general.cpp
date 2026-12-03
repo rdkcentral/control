@@ -266,7 +266,7 @@ ctrlm_rf4ce_product_name_t::~ctrlm_rf4ce_product_name_t() {
 void ctrlm_rf4ce_product_name_t::set_product_name(std::string product_name) {
     ctrlm_string_db_attr_t::set_value(product_name);
     if(this->value.length() > 20) {
-        this->value = this->value.substr(20);
+        this->value = this->value.substr(0, 20);
     }
     if(this->updated_listener) {
         XLOGD_INFO("calling updated listener for %s", this->get_name().c_str());
@@ -361,11 +361,7 @@ ctrlm_rf4ce_rib_attr_t::status ctrlm_rf4ce_product_name_t::write_rib(ctrlm_rf4ce
     if(data) {
         if(len <= 20) {
             std::string temp = this->value;
-            this->value = std::string(data);
-            if(this->value.length() > 20) {
-                XLOGD_WARN("copied more than max allowed bytes, using substr");
-                this->value = this->value.substr(20);
-            }
+            this->value.assign(data, strnlen(data, len));
             ret = ctrlm_rf4ce_rib_attr_t::status::SUCCESS;
             XLOGD_INFO("%s write to RIB: %s", this->get_name().c_str(), this->to_string().c_str());
             if(this->value != temp) {
@@ -558,6 +554,7 @@ ctrlm_rf4ce_rib_attr_t::status ctrlm_rf4ce_controller_capabilities_t::read_rib(c
     ctrlm_rf4ce_rib_attr_t::status ret = ctrlm_rf4ce_rib_attr_t::status::FAILURE;
     if(data && len) {
         if(*len >= CONTROLLER_CAPABILITIES_LEN) {
+            memset(data, 0, CONTROLLER_CAPABILITIES_LEN);
             if(this->has_capability(ctrlm_controller_capabilities_t::capability::FMR)) {
                 data[0] |= BYTE0_FLAGS_FMR;
             }
@@ -567,6 +564,7 @@ ctrlm_rf4ce_rib_attr_t::status ctrlm_rf4ce_controller_capabilities_t::read_rib(c
             if(this->has_capability(ctrlm_controller_capabilities_t::capability::HAPTICS)) {
                 data[0] |= BYTE0_FLAGS_HAPTICS;
             }
+            *len = CONTROLLER_CAPABILITIES_LEN;
             ret = ctrlm_rf4ce_rib_attr_t::status::SUCCESS;
             XLOGD_INFO("%s read from RIB: %s", this->get_name().c_str(), this->to_string().c_str());
         } else {

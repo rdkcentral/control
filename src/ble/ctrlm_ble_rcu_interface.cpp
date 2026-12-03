@@ -97,6 +97,31 @@ bool ble_rcu_bounded_reply_wait(const std::shared_ptr<BleRcuBoundedReply> &resul
     return (rc == 0);
 }
 
+// The remote reports its custom wakeup list as (keycode, config) byte pairs; only non-zero
+// keycodes are kept.  Returns false without writing anything if the decoded list does not fit.
+bool ble_rcu_decode_wakeup_custom_list(const std::vector<uint8_t> &list, int *keys, int *keys_size)
+{
+    int count = 0;
+    for (size_t i = 0; i < list.size(); i += 2) {
+        if (list[i] != 0) {
+            count++;
+        }
+    }
+    if (count > CTRLM_WAKEUP_CONFIG_LIST_MAX_SIZE) {
+        XLOGD_ERROR("custom wakeup list has %d keys, max is %d", count, CTRLM_WAKEUP_CONFIG_LIST_MAX_SIZE);
+        return false;
+    }
+
+    int idx = 0;
+    for (size_t i = 0; i < list.size(); i += 2) {
+        if (list[i] != 0) {
+            keys[idx++] = ctrlm_ble_utils_ConvertUsbKbdCodeToLinux(list[i]);
+        }
+    }
+    *keys_size = idx;
+    return true;
+}
+
 } // namespace
 
 
@@ -209,7 +234,7 @@ void ctrlm_ble_rcu_interface_t::initialize()
             {
                 XLOGD_DEBUG("BLE RCU state = <%s>", ctrlm_rf_pair_state_str((ctrlm_rf_pair_state_t)state));
 
-                ctrlm_hal_ble_RcuStatusData_t params;
+                ctrlm_hal_ble_RcuStatusData_t params = {};
                 params.property_updated = CTRLM_HAL_BLE_PROPERTY_STATE;
                 params.state = (ctrlm_rf_pair_state_t)state;
                 m_rcuStatusChangedSlots.invoke(&params);
@@ -354,7 +379,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
                 }
             }
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_CONNECTED;
             params.rcu_data.ieee_address = address.toUInt64();
             params.rcu_data.connected = connected;
@@ -368,7 +393,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU name changed to <%s>", name.c_str());
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_NAME;
             params.rcu_data.ieee_address = address.toUInt64();
             errno_t safec_rc = strcpy_s(params.rcu_data.name, sizeof(params.rcu_data.name), name.c_str());
@@ -383,7 +408,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU manufacturer name changed to <%s>", name.c_str());
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_MANUFACTURER;
             params.rcu_data.ieee_address = address.toUInt64();
             errno_t safec_rc = strcpy_s(params.rcu_data.manufacturer, sizeof(params.rcu_data.manufacturer), name.c_str());
@@ -397,7 +422,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU model number changed to <%s>", name.c_str());
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_MODEL;
             params.rcu_data.ieee_address = address.toUInt64();
             errno_t safec_rc = strcpy_s(params.rcu_data.model, sizeof(params.rcu_data.model), name.c_str());
@@ -411,7 +436,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU serial number changed to <%s>", name.c_str());
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_SERIAL_NUMBER;
             params.rcu_data.ieee_address = address.toUInt64();
             errno_t safec_rc = strcpy_s(params.rcu_data.serial_number, sizeof(params.rcu_data.serial_number), name.c_str());
@@ -425,7 +450,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU hardware revision changed to <%s>", name.c_str());
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_HW_REVISION;
             params.rcu_data.ieee_address = address.toUInt64();
             errno_t safec_rc = strcpy_s(params.rcu_data.hw_revision, sizeof(params.rcu_data.hw_revision), name.c_str());
@@ -439,7 +464,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU firmware version changed to <%s>", name.c_str());
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_FW_REVISION;
             params.rcu_data.ieee_address = address.toUInt64();
             errno_t safec_rc = strcpy_s(params.rcu_data.fw_revision, sizeof(params.rcu_data.fw_revision), name.c_str());
@@ -453,7 +478,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_INFO("BLE RCU %s software version changed to <%s>", address.toString().c_str(), name.c_str());
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_SW_REVISION;
             params.rcu_data.ieee_address = address.toUInt64();
             errno_t safec_rc = strcpy_s(params.rcu_data.sw_revision, sizeof(params.rcu_data.sw_revision), name.c_str());
@@ -467,7 +492,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU battery level changed to <%d%%>", level);
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_BATTERY_LEVEL;
             params.rcu_data.ieee_address = address.toUInt64();
             params.rcu_data.battery_level = (unsigned int)level;
@@ -481,7 +506,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU unpair reason changed to <%u>", reason);
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_UNPAIR_REASON;
             params.rcu_data.ieee_address = address.toUInt64();
             params.rcu_data.unpair_reason = (ctrlm_ble_RcuUnpairReason_t)reason;
@@ -494,7 +519,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU reboot reason changed to <%u>", reason);
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_REBOOT_REASON;
             params.rcu_data.ieee_address = address.toUInt64();
             params.rcu_data.reboot_reason = (ctrlm_ble_RcuRebootReason_t)reason;
@@ -509,7 +534,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU last key press changed to <%u>", key);
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_LAST_WAKEUP_KEY;
             params.rcu_data.ieee_address = address.toUInt64();
             params.rcu_data.last_wakeup_key = ctrlm_ble_utils_ConvertUsbKbdCodeToLinux(key);
@@ -522,7 +547,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU advertising config changed to <%u>", config);
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_WAKEUP_CONFIG;
             params.rcu_data.ieee_address = address.toUInt64();
             params.rcu_data.wakeup_config = config;
@@ -535,20 +560,13 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU advertising config custom list changed.");
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_WAKEUP_CUSTOM_LIST;
             params.rcu_data.ieee_address = address.toUInt64();
 
-            if (list.size() <= (sizeof(params.rcu_data.wakeup_custom_list) / sizeof(params.rcu_data.wakeup_custom_list[0]))) {
-                int idx = 0;
-                for (unsigned int i = 0; i < list.size(); i += 2) {
-                    if (list[i] != 0) {
-                        // Format of this list is the keycode followed by config byte.  We only care about the keycodes (even bytes)
-                        params.rcu_data.wakeup_custom_list[idx] = ctrlm_ble_utils_ConvertUsbKbdCodeToLinux(list[i]);
-                        idx++;
-                    }
-                }
-                params.rcu_data.wakeup_custom_list_size = idx;
+            if (!ble_rcu_decode_wakeup_custom_list(list, params.rcu_data.wakeup_custom_list, &params.rcu_data.wakeup_custom_list_size)) {
+                XLOGD_ERROR("ignoring custom wakeup list update from <%s>", address.toString().c_str());
+                return;
             }
             m_rcuStatusChangedSlots.invoke(&params);
         };
@@ -559,7 +577,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU audio streaming changed to %s", streaming ? "TRUE" : "FALSE");
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_AUDIO_STREAMING;
             params.rcu_data.ieee_address = address.toUInt64();
             params.rcu_data.audio_streaming = streaming;
@@ -573,7 +591,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU gain level changed to %u", gain);
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_AUDIO_GAIN_LEVEL;
             params.rcu_data.ieee_address = address.toUInt64();
             params.rcu_data.audio_gain_level = gain;
@@ -587,7 +605,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU audio codecs changed to 0x%X", codecs);
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_AUDIO_CODECS;
             params.rcu_data.ieee_address = address.toUInt64();
             params.rcu_data.audio_codecs = codecs;
@@ -600,7 +618,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_DEBUG("BLE RCU IR code ID changed to %d", codeId);
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_IR_CODE;
             params.rcu_data.ieee_address = address.toUInt64();
             params.rcu_data.ir_code = codeId;
@@ -613,7 +631,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_INFO("BLE RCU IR Support bitmap changed to 0x%X", irSupport);
 
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
 
             params.rcu_data.irdbs_supported = irSupport;
 
@@ -626,7 +644,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
 
     auto upgradingChangedSlot = [this, address](bool upgrading)
         {
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
 
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_IS_UPGRADING;
             params.rcu_data.ieee_address = address.toUInt64();
@@ -638,7 +656,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
 
     auto upgradeProgressChangedSlot = [this, address](int progress)
         {
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
 
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_UPGRADE_PROGRESS;
             params.rcu_data.ieee_address = address.toUInt64();
@@ -650,7 +668,7 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
 
     auto upgradeErrorSlot = [this, address](string errorMessage)
         {
-            ctrlm_hal_ble_RcuStatusData_t params;
+            ctrlm_hal_ble_RcuStatusData_t params = {};
 
             params.property_updated = CTRLM_HAL_BLE_PROPERTY_UPGRADE_ERROR;
             params.rcu_data.ieee_address = address.toUInt64();
@@ -727,17 +745,8 @@ ctrlm_hal_ble_rcu_data_t ctrlm_ble_rcu_interface_t::getAllDeviceProperties(uint6
     ret.wakeup_config = device->advConfig();
 
     vector<uint8_t> list = device->advConfigCustomList();
-
-    if (list.size() <= (sizeof(ret.wakeup_custom_list) / sizeof(ret.wakeup_custom_list[0]))) {
-        // Format of this list is the keycode followed by config byte.  We only care about the keycodes (even bytes)
-        int idx = 0;
-        for (unsigned int i = 0; i < list.size(); i += 2) {
-            if (list[i] != 0) {
-                ret.wakeup_custom_list[idx] = ctrlm_ble_utils_ConvertUsbKbdCodeToLinux(list[i]);
-                idx++;
-            }
-        }
-        ret.wakeup_custom_list_size = idx;
+    if (!ble_rcu_decode_wakeup_custom_list(list, ret.wakeup_custom_list, &ret.wakeup_custom_list_size)) {
+        ret.wakeup_custom_list_size = 0;
     }
 
     // IR Service
@@ -1411,7 +1420,7 @@ bool ctrlm_ble_rcu_interface_t::startUpgrade(uint64_t ieee_address, const std::s
             if (reply->isError()) {
                 XLOGD_ERROR("startUpgrade failed due to <%s>", reply->errorMessage().c_str());
 
-                ctrlm_hal_ble_RcuStatusData_t params;
+                ctrlm_hal_ble_RcuStatusData_t params = {};
                 params.property_updated = CTRLM_HAL_BLE_PROPERTY_UPGRADE_ERROR;
                 params.rcu_data.ieee_address = ieee_address;
                 errno_t safec_rc = strcpy_s(params.rcu_data.upgrade_error, sizeof(params.rcu_data.upgrade_error), reply->errorMessage().c_str());
@@ -1649,7 +1658,7 @@ static void FindRcuInputDevices(ctrlm_ble_rcu_interface_t *metadata,
                             rcu.first.toString().c_str(), deviceMinorId);
 
                     // send deviceid up to the network
-                    ctrlm_hal_ble_RcuStatusData_t params;
+                    ctrlm_hal_ble_RcuStatusData_t params = {};
                     params.property_updated = CTRLM_HAL_BLE_PROPERTY_DEVICE_ID;
                     params.rcu_data.ieee_address = rcu.first.toUInt64();
                     params.rcu_data.device_minor_id = deviceMinorId;

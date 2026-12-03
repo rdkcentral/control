@@ -36,6 +36,7 @@
 #include "json_config.h"
 #include "ctrlm_tr181.h"
 #include "ctrlm_ipc_device_update.h"
+#include <sys/stat.h>
 #include <iostream>
 #include <string>
 #include <stdlib.h>
@@ -1277,6 +1278,10 @@ static bool ctrlm_ble_parse_upgrade_image_info(const std::string &filename, ctrl
       XLOGD_ERROR("Missing File Name");
       return false;
    }
+   if(!ctrlm_utils_is_bare_filename(image_info.image_filename)) {
+      XLOGD_ERROR("Invalid File Name <%s>", image_info.image_filename.c_str());
+      return false;
+   }
 
    /////////////////////////////////////////////////////////////
    // Optional parameters in firmware image metadata file
@@ -1387,6 +1392,13 @@ void ctrlm_obj_network_ble_t::req_process_upgrade_controllers(void *data, int si
 
    if (!upgrade_in_progress_) {
       for (auto const &upgrade_image : upgrade_images_) {
+         // The image must be a regular file inside the extraction directory, never a symlink to somewhere else
+         string image_path = upgrade_image.second.path + "/" + upgrade_image.second.image_filename;
+         struct stat image_stat;
+         if (lstat(image_path.c_str(), &image_stat) != 0 || !S_ISREG(image_stat.st_mode)) {
+            XLOGD_ERROR("Upgrade image <%s> is not a regular file, skipping", image_path.c_str());
+            continue;
+         }
          for (auto &controller : controllers_) {
             string ota_product_name;
             if (true == controller.second->getOTAProductName(ota_product_name)) {
@@ -2072,6 +2084,10 @@ void ctrlm_obj_network_ble_t::ind_process_rcu_status(void *data, int size) {
                   schedule_status_event();
                   break;
                case CTRLM_HAL_BLE_PROPERTY_WAKEUP_CUSTOM_LIST:
+                  if (dqm->rcu_data.wakeup_custom_list_size < 0 || dqm->rcu_data.wakeup_custom_list_size > CTRLM_WAKEUP_CONFIG_LIST_MAX_SIZE) {
+                     XLOGD_ERROR("Controller <%s> invalid wakeup custom list size <%d>, ignoring", controller->ieee_address_get().to_string().c_str(), dqm->rcu_data.wakeup_custom_list_size);
+                     break;
+                  }
                   controller->setWakeupCustomList(dqm->rcu_data.wakeup_custom_list, dqm->rcu_data.wakeup_custom_list_size);
                   XLOGD_INFO("Controller <%s> notified wakeup custom list = <%s>", controller->ieee_address_get().to_string().c_str(), controller->wakeupCustomListToString().c_str());
                   schedule_status_print();

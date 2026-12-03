@@ -71,12 +71,20 @@ typedef struct {
 
 static ctrlm_sm_global_t g_ctrlm_sm = { -1, NULL };
 
+// Only reuse a segment that ctrlm itself owns, that no other user can access and that has the expected size.
+static bool ctrlm_sm_segment_trusted(const struct stat *buf) {
+   if(buf->st_uid != geteuid() || (buf->st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+      return(false);
+   }
+   return(buf->st_size == 0 || buf->st_size == (off_t)sizeof(ctrlm_shared_memory_t));
+}
+
 bool ctrlm_sm_init() {
    bool created = false;
 
    if(g_ctrlm_sm.fd < 0) {
       errno = 0;
-      g_ctrlm_sm.fd = shm_open(CTRLM_SHARED_MEMORY_NAME, O_CREAT | O_RDWR, 0666);
+      g_ctrlm_sm.fd = shm_open(CTRLM_SHARED_MEMORY_NAME, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
 
       if(g_ctrlm_sm.fd < 0) {
          int errsv = errno;
@@ -92,6 +100,19 @@ bool ctrlm_sm_init() {
       XLOGD_ERROR("Unable to stat shared memory <%s>", strerror(errsv));
       ctrlm_sm_term(true);
       return(false);
+   }
+
+   if(!ctrlm_sm_segment_trusted(&buf)) {
+      XLOGD_WARN("Discarding untrusted shared memory region uid <%u> mode <%o> size <%lld>", (unsigned int)buf.st_uid, (unsigned int)(buf.st_mode & 0777), (long long)buf.st_size);
+      ctrlm_sm_term(true);
+      return(false);
+   }
+
+   // shm_open applies the umask to the mode, so set owner read/write explicitly
+   errno = 0;
+   if(fchmod(g_ctrlm_sm.fd, S_IRUSR | S_IWUSR) < 0) {
+      int errsv = errno;
+      XLOGD_WARN("Unable to set shared memory mode <%s>", strerror(errsv));
    }
 
    if(0 == buf.st_size) {
@@ -110,8 +131,9 @@ bool ctrlm_sm_init() {
       errno = 0;
       g_ctrlm_sm.mmap = (ctrlm_shared_memory_t *)mmap(NULL, sizeof(ctrlm_shared_memory_t), (PROT_READ | PROT_WRITE), MAP_SHARED, g_ctrlm_sm.fd, 0);
 
-      if(NULL == g_ctrlm_sm.mmap) {
+      if(MAP_FAILED == (void *)g_ctrlm_sm.mmap) {
          int errsv = errno;
+         g_ctrlm_sm.mmap = NULL;
          XLOGD_ERROR("unable to map shared memory %d <%s>", g_ctrlm_sm.fd, strerror(errsv));
          ctrlm_sm_term(true);
          return(false);

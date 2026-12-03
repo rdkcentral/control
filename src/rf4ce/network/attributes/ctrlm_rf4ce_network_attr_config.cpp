@@ -148,7 +148,10 @@ void ctrlm_rf4ce_rsp_time_t::set_updated_listener(ctrlm_rf4ce_rsp_time_listener_
 ctrlm_rf4ce_rib_attr_t::status ctrlm_rf4ce_rsp_time_t::read_rib(ctrlm_rf4ce_rib_attr_t::access accessor, rf4ce_rib_attr_index_t index, char *data, size_t *len) {
     ctrlm_rf4ce_rib_attr_t::status ret = ctrlm_rf4ce_rib_attr_t::status::FAILURE;
     if(data && len) {
-        if(index == RESPONSE_TIME_PROFILE_XRC ||
+        if(*len < sizeof(uint16_t)) {
+            XLOGD_ERROR("buffer is not large enough <%d>", *len);
+            ret = ctrlm_rf4ce_rib_attr_t::status::WRONG_SIZE;
+        } else if(index == RESPONSE_TIME_PROFILE_XRC ||
            index == RESPONSE_TIME_PROFILE_XVP ||
            index == RESPONSE_TIME_PROFILE_XDIU) {
             data[0] =  this->rsp_times[index]       & 0xFF;

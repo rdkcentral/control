@@ -18,11 +18,19 @@
 */
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdint.h>
+#include <errno.h>
 #include <string.h>
 #include <time.h>
 #include <sys/time.h>
 #include <sstream>
 #include <archive.h>
+#include <archive_entry.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <vector>
 #include <algorithm>
 #include <cctype>
 #include <tuple>
@@ -1684,78 +1692,132 @@ std::string ctrlm_convert_mac_long_to_string ( const unsigned long long ieee_add
    return string(ascii_mac);
 }
 
-static bool ctrlm_rm_rf(const std::string &path, unsigned int recursive_depth = MAX_RECURSE_DEPTH) {
-   /* This is the implementation for (rm -rf) command */
-   XLOGD_INFO("Removing the directory <%s> ", path.c_str());
-   bool status = false;
+static bool ctrlm_rm_rf_contents(int dir_fd, const std::string &path, unsigned int recursive_depth);
 
+// Removes the entry <name> in the directory dir_fd.  Symlinks are removed as links and never followed.
+static bool ctrlm_rm_rf_entry(int dir_fd, const char *name, const std::string &path, unsigned int recursive_depth) {
+   errno = 0;
+   if(0 == unlinkat(dir_fd, name, 0)) {
+      return(true);
+   }
+   int errsv = errno;
+   if(errsv == ENOENT) {
+      return(true);
+   }
+   if(errsv != EISDIR && errsv != EPERM) {
+      XLOGD_ERROR("Failed unlink %s/%s, unlink call error (%s)", path.c_str(), name, strerror(errsv));
+      return(false);
+   }
    if(0 == recursive_depth) {
-     XLOGD_ERROR("Maximum recursion depth reached");
-     return false;
+      XLOGD_ERROR("Maximum recursion depth reached at %s/%s", path.c_str(), name);
+      return(false);
    }
 
-   /* DIR handler */
    errno = 0;
-   DIR *handler = opendir(path.c_str());
-   if(handler == NULL){
-     int errsv = errno;
-     XLOGD_ERROR("Failed opendir to %s, opendir call error (%s)", path.c_str(), strerror(errsv));
-     return false;
+   int sub_fd = openat(dir_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+   if(sub_fd < 0) {
+      errsv = errno;
+      XLOGD_ERROR("Failed open %s/%s, open call error (%s)", path.c_str(), name, strerror(errsv));
+      return(false);
+   }
+   std::string sub_path = path + "/" + name;
+   if(!ctrlm_rm_rf_contents(sub_fd, sub_path, recursive_depth - 1)) {
+      return(false);
+   }
+   errno = 0;
+   if(0 != unlinkat(dir_fd, name, AT_REMOVEDIR)) {
+      errsv = errno;
+      XLOGD_ERROR("Failed rmdir %s, rmdir call error (%s)", sub_path.c_str(), strerror(errsv));
+      return(false);
+   }
+   return(true);
+}
+
+// Removes everything inside the directory dir_fd.  Takes ownership of dir_fd.
+static bool ctrlm_rm_rf_contents(int dir_fd, const std::string &path, unsigned int recursive_depth) {
+   errno = 0;
+   DIR *handler = fdopendir(dir_fd);
+   if(handler == NULL) {
+      int errsv = errno;
+      XLOGD_ERROR("Failed opendir to %s, opendir call error (%s)", path.c_str(), strerror(errsv));
+      close(dir_fd);
+      return(false);
    }
 
-   /* handler to run-through the available directoreis and files */
+   // Read all names first; removing entries while iterating a directory stream is unspecified
+   std::vector<std::string> names;
    struct dirent *dir;
-
+   bool status = true;
    errno = 0;
-   status = true;
-   while (status && (dir = readdir(handler))) {
-     bool recurse_status = false;
-
-     /* skip recursive calls on "." and ".." */
-     if (!strcmp(dir->d_name, ".") || !strcmp(dir->d_name, "..")) {
-        continue;
-     }
-
-     string entry_path = path + "/" + dir->d_name;
-     errno = 0;
-     if(0 == unlink(entry_path.c_str())) {
-        recurse_status = true;
-     } else {
-        int errsv = errno;
-        if(errsv == EISDIR || errsv == EPERM) {
-           recurse_status = ctrlm_rm_rf(entry_path, recursive_depth - 1);
-        } else {
-           XLOGD_ERROR("Failed unlink %s, unlink call error (%s)", entry_path.c_str(), strerror(errsv));
-           recurse_status = false;
-        }
-     }
-     status = recurse_status;
-   }
-
-   if(dir  == NULL && errno == 0){
-     XLOGD_INFO("End of directory stream reached");
-   } else if(dir  == NULL && errno != 0){
-     int errsv = errno;
-     XLOGD_ERROR("Failed readdir to %s, readdir call error (%s)", path.c_str(), strerror(errsv));
-     status = false;
-   }
-
-   errno = 0;
-   if( 0 != closedir(handler)) {
-     int errsv = errno;
-     XLOGD_ERROR("Failed closedir to %s, closedir call error (%s)", path.c_str(), strerror(errsv));
-     return false;
-   }
-
-   if (status) {
-      errno = 0;
-      if(0 != rmdir(path.c_str())){
-        int errsv = errno;
-        XLOGD_ERROR("Failed rmdir %s, rmdir call error (%s)", path.c_str(), strerror(errsv));
-        return false;
+   while((dir = readdir(handler)) != NULL) {
+      if(strcmp(dir->d_name, ".") != 0 && strcmp(dir->d_name, "..") != 0) {
+         names.push_back(dir->d_name);
       }
+      errno = 0;
    }
-   return status;
+   if(errno != 0) {
+      int errsv = errno;
+      XLOGD_ERROR("Failed readdir to %s, readdir call error (%s)", path.c_str(), strerror(errsv));
+      status = false;
+   }
+
+   for(size_t i = 0; status && i < names.size(); i++) {
+      status = ctrlm_rm_rf_entry(dirfd(handler), names[i].c_str(), path, recursive_depth);
+   }
+
+   errno = 0;
+   if(0 != closedir(handler)) {
+      int errsv = errno;
+      XLOGD_ERROR("Failed closedir to %s, closedir call error (%s)", path.c_str(), strerror(errsv));
+      return(false);
+   }
+   return(status);
+}
+
+static bool ctrlm_rm_rf(const std::string &path_in, unsigned int recursive_depth = MAX_RECURSE_DEPTH) {
+   /* This is the implementation for (rm -rf) command.  It never follows symlinks. */
+   XLOGD_INFO("Removing the directory <%s> ", path_in.c_str());
+
+   // A trailing '/' would make open() and lstat() follow a symlink, so strip it
+   std::string path = path_in;
+   while(path.length() > 1 && path.back() == '/') {
+      path.pop_back();
+   }
+   if(path.empty() || path == "/") {
+      XLOGD_ERROR("Refusing to remove <%s>", path_in.c_str());
+      return(false);
+   }
+
+   errno = 0;
+   int dir_fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+   if(dir_fd < 0) {
+      int errsv = errno;
+      struct stat link_stat;
+      if((errsv == ELOOP || errsv == ENOTDIR) && 0 == lstat(path.c_str(), &link_stat) && (S_ISLNK(link_stat.st_mode) || S_ISREG(link_stat.st_mode))) {
+         // The path itself is a symlink or file: remove only that, never its target
+         errno = 0;
+         if(0 != unlink(path.c_str())) {
+            errsv = errno;
+            XLOGD_ERROR("Failed unlink %s, unlink call error (%s)", path.c_str(), strerror(errsv));
+            return(false);
+         }
+         return(true);
+      }
+      XLOGD_ERROR("Failed opendir to %s, opendir call error (%s)", path.c_str(), strerror(errsv));
+      return(false);
+   }
+
+   if(!ctrlm_rm_rf_contents(dir_fd, path, recursive_depth)) {
+      return(false);
+   }
+
+   errno = 0;
+   if(0 != rmdir(path.c_str())) {
+      int errsv = errno;
+      XLOGD_ERROR("Failed rmdir %s, rmdir call error (%s)", path.c_str(), strerror(errsv));
+      return(false);
+   }
+   return(true);
 }
 
 bool ctrlm_utils_rm_rf(const std::string &path){
@@ -1764,6 +1826,26 @@ bool ctrlm_utils_rm_rf(const std::string &path){
    status = ctrlm_rm_rf(path);
    ctrlm_utils_sem_post();
    return status;
+}
+
+static bool ctrlm_tar_archive_copy_data(struct archive *arch, struct archive *disk) {
+   const void *buff;
+   size_t      size;
+   la_int64_t  offset;
+   while(true) {
+      int result = archive_read_data_block(arch, &buff, &size, &offset);
+      if(result == ARCHIVE_EOF) {
+         return(true);
+      }
+      if(result < ARCHIVE_WARN) {
+         XLOGD_ERROR("read data error %s", archive_error_string(arch));
+         return(false);
+      }
+      if(archive_write_data_block(disk, buff, size, offset) < ARCHIVE_WARN) {
+         XLOGD_ERROR("write data error %s", archive_error_string(disk));
+         return(false);
+      }
+   }
 }
 
 bool ctrlm_tar_archive_extract(const std::string &archive_path, const std::string &dest_path) {
@@ -1828,26 +1910,67 @@ bool ctrlm_tar_archive_extract(const std::string &archive_path, const std::strin
       return false;
    }
 
-   /* extract each file */
-   do {
+   /* extract each file.  Only regular files and directories are allowed, and the disk writer refuses absolute
+      paths, ".." components and writes through symlinks.  Any rejected entry fails the whole archive.
+      archive_write_disk is used directly because archive_read_extract downgrades these rejections to warnings. */
+   struct archive *disk = archive_write_disk_new();
+   if(disk == NULL || ARCHIVE_OK != archive_write_disk_set_options(disk, ARCHIVE_EXTRACT_SECURE_NODOTDOT | ARCHIVE_EXTRACT_SECURE_SYMLINKS | ARCHIVE_EXTRACT_SECURE_NOABSOLUTEPATHS)) {
+      XLOGD_ERROR("Unable to create disk writer");
+      if(disk != NULL) {
+         archive_write_free(disk);
+      }
+      disk = NULL;
+   }
+   bool extracted_any = false;
+   bool failed        = (disk == NULL);
+   while(!failed) {
       result = archive_read_next_header (arch, &entry);
       if (result == ARCHIVE_EOF) {
          break;
       }
       if (result != ARCHIVE_OK) {
          XLOGD_ERROR("Cannot read header  %s", archive_error_string (arch));
+         failed = true;
          break;
       }
 
-      result = archive_read_extract (arch, entry, 0);
-      if (result == ARCHIVE_OK || result == ARCHIVE_WARN) {
-         /* tar is extracted successfully*/
-         status = true;
-      } else {
-         XLOGD_ERROR("Cannot extract %s", archive_error_string (arch));
+      const char *entry_name = archive_entry_pathname(entry);
+      mode_t      entry_type = archive_entry_filetype(entry);
+      if ((entry_type != AE_IFREG && entry_type != AE_IFDIR) || archive_entry_hardlink(entry) != NULL) {
+         XLOGD_ERROR("Rejecting archive entry <%s> type <0%o>", entry_name ? entry_name : "", (unsigned int)entry_type);
+         failed = true;
          break;
       }
-    } while(1);
+
+      result = archive_write_header(disk, entry);
+      if (result < ARCHIVE_WARN) {
+         XLOGD_ERROR("Rejecting archive entry <%s> %s", entry_name ? entry_name : "", archive_error_string(disk));
+         failed = true;
+         break;
+      }
+      if (result == ARCHIVE_WARN) {
+         XLOGD_WARN("archive entry <%s> %s", entry_name ? entry_name : "", archive_error_string(disk));
+      }
+
+      if (entry_type == AE_IFREG && !ctrlm_tar_archive_copy_data(arch, disk)) {
+         XLOGD_ERROR("Cannot extract <%s>", entry_name ? entry_name : "");
+         failed = true;
+         break;
+      }
+
+      result = archive_write_finish_entry(disk);
+      if (result < ARCHIVE_WARN) {
+         XLOGD_ERROR("Cannot finish <%s> %s", entry_name ? entry_name : "", archive_error_string(disk));
+         failed = true;
+         break;
+      }
+      extracted_any = true;
+   }
+   if(disk != NULL) {
+      archive_write_close(disk);
+      archive_write_free(disk);
+   }
+   status = (extracted_any && !failed);
 
    /* close the archive */
    archive_read_close (arch);
@@ -2295,16 +2418,50 @@ ctrlm_rcu_wakeup_config_t ctrlm_utils_str_to_wakeup_config(const std::string &wa
         return CTRLM_RCU_WAKEUP_CONFIG_INVALID;
 }
 
-int ctrlm_utils_custom_key_str_to_array(const std::string &custom_keys, int *custom_list) {
-    int size_of_custom_list = 0;
-    std::stringstream ss(custom_keys);
-    std::string token;
-
-    while (std::getline(ss, token, ',')) {
-        custom_list[size_of_custom_list] = std::stoi(token);
-        size_of_custom_list++;
+int ctrlm_utils_custom_key_str_to_array(const std::string &custom_keys, int *custom_list, int capacity) {
+    if(custom_list == NULL || capacity < 0) {
+        XLOGD_ERROR("invalid parameters");
+        return(-1);
     }
-    return size_of_custom_list;
+    if(custom_keys.empty()) {
+        return(0);
+    }
+
+    const char *whitespace = " \t\r\n";
+    int    count = 0;
+    size_t start = 0;
+
+    while(true) {
+        size_t end = custom_keys.find(',', start);
+        std::string token = custom_keys.substr(start, (end == std::string::npos) ? std::string::npos : end - start);
+
+        size_t first = token.find_first_not_of(whitespace);
+        if(first == std::string::npos) {
+            XLOGD_ERROR("empty custom key at index %d", count);
+            return(-1);
+        }
+        token = token.substr(first, token.find_last_not_of(whitespace) - first + 1);
+
+        if(count >= capacity) {
+            XLOGD_ERROR("too many custom keys, max %d", capacity);
+            return(-1);
+        }
+
+        char *token_end = NULL;
+        errno = 0;
+        long value = strtol(token.c_str(), &token_end, 10);
+        if(errno != 0 || token_end == token.c_str() || *token_end != '\0' || value < 0 || value > UINT16_MAX) {
+            XLOGD_ERROR("invalid custom key at index %d", count);
+            return(-1);
+        }
+        custom_list[count++] = (int)value;
+
+        if(end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return(count);
 }
 
 const char *ctrlm_rf_pair_state_str(ctrlm_rf_pair_state_t state)
@@ -2338,6 +2495,13 @@ const char *ctrlm_rcu_upgrade_state_str(ctrlm_rcu_upgrade_state_t state)
 bool ctrlm_utils_is_valid_uuid(const std::string &uuid) {
     uuid_t tmp;
     return (uuid_parse(uuid.c_str(), tmp) == 0);
+}
+
+bool ctrlm_utils_is_bare_filename(const std::string &name) {
+    if(name.empty() || name == "." || name == "..") {
+        return(false);
+    }
+    return(name.find('/') == std::string::npos && name.find('\0') == std::string::npos);
 }
 
 bool ctrlm_file_type_matches(const char *path, const char* filetype) {

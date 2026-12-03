@@ -625,11 +625,7 @@ ctrlm_rf4ce_rib_attr_t::status ctrlm_rf4ce_sw_build_id_t::write_rib(ctrlm_rf4ce_
     if(data) {
         if(len <= RF4CE_BUILD_ID_MAX_LEN) {
             ctrlm_sw_build_id_t temp(this->id);
-            this->id = std::string(data);
-            if(this->id.length() > RF4CE_BUILD_ID_MAX_LEN) {
-                XLOGD_WARN("copied more than max allowed bytes, using substr");
-                this->id = this->id.substr(RF4CE_BUILD_ID_MAX_LEN);
-            }
+            this->id.assign(data, strnlen(data, len));
             ret = ctrlm_rf4ce_rib_attr_t::status::SUCCESS;
             XLOGD_INFO("%s write to RIB: %s", this->get_name().c_str(), this->to_string().c_str());
             if(*this != temp) {

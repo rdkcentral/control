@@ -702,7 +702,11 @@ IARM_Result_t ctrlm_rcp_ipc_iarm_thunder_t::write_rcu_wakeup_config(void *arg)
     ctrlm_iarm_call_WriteRcuWakeupConfig_params_t params = {};
     params.network_id     = CTRLM_MAIN_NETWORK_ID_ALL;
     params.config         = ctrlm_utils_str_to_wakeup_config(wakeup_config);
-    params.customListSize = ctrlm_utils_custom_key_str_to_array(custom_keys, params.customList);
+    params.customListSize = ctrlm_utils_custom_key_str_to_array(custom_keys, params.customList, CTRLM_WAKEUP_CONFIG_LIST_MAX_SIZE);
+    if(params.customListSize < 0) {
+        XLOGD_ERROR("Invalid %s parameter", CUSTOM_KEYS);
+        return(IARM_RESULT_INVALID_PARAM);
+    }
 
     sync_send_netw_handler_to_main_queue<ctrlm_iarm_call_WriteRcuWakeupConfig_params_t *,
                                          ctrlm_main_queue_msg_write_advertising_config_t>

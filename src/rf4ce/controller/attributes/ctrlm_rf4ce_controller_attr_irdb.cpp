@@ -23,6 +23,7 @@
 #include "ctrlm_db_types.h"
 #include "ctrlm_database.h"
 #include <sstream>
+#include <cstring>
 
 // ctrlm_rf4ce_irdb_status_t
 ctrlm_rf4ce_irdb_status_t::ctrlm_rf4ce_irdb_status_t() :
@@ -85,6 +86,10 @@ std::string ctrlm_rf4ce_irdb_status_t::to_string() const {
 #define CONTROLLER_IRDB_STATUS_INDEX        (0x00)
 #define CONTROLLER_IRDB_STATUS_LEN          (13)
 #define CONTROLLER_IRDB_STATUS_EXTENDED_LEN (15)
+// TV and AVR codes each occupy a fixed 6-byte field
+#define CONTROLLER_IRDB_STATUS_CODE_LEN     (6)
+#define CONTROLLER_IRDB_STATUS_TV_OFFSET    (1)
+#define CONTROLLER_IRDB_STATUS_AVR_OFFSET   (7)
 ctrlm_rf4ce_controller_irdb_status_t::ctrlm_rf4ce_controller_irdb_status_t(ctrlm_obj_network_t *net, ctrlm_controller_id_t id) :
 ctrlm_rf4ce_irdb_status_t(),
 ctrlm_db_attr_t(net, id),
@@ -150,14 +155,8 @@ bool ctrlm_rf4ce_controller_irdb_status_t::read_db(ctrlm_db_ctx_t ctx) {
         if(len >= 0) {
             if(len >= CONTROLLER_IRDB_STATUS_LEN) {
                 this->flags               = buf[0];
-                this->irdb_string_tv      = std::string(&buf[1]);
-                if(this->irdb_string_tv.length() > 6) {
-                    this->irdb_string_tv = this->irdb_string_tv.substr(6);;
-                }
-                this->irdb_string_avr     = std::string(&buf[7]);
-                if(this->irdb_string_avr.length() > 6) {
-                    this->irdb_string_avr = this->irdb_string_avr.substr(6);;
-                }
+                this->irdb_string_tv.assign(&buf[CONTROLLER_IRDB_STATUS_TV_OFFSET], strnlen(&buf[CONTROLLER_IRDB_STATUS_TV_OFFSET], CONTROLLER_IRDB_STATUS_CODE_LEN));
+                this->irdb_string_avr.assign(&buf[CONTROLLER_IRDB_STATUS_AVR_OFFSET], strnlen(&buf[CONTROLLER_IRDB_STATUS_AVR_OFFSET], CONTROLLER_IRDB_STATUS_CODE_LEN));
                 if(len == CONTROLLER_IRDB_STATUS_EXTENDED_LEN) {
                     this->tv_load_status  = (ctrlm_rf4ce_controller_irdb_status_t::load_status)buf[13];
                     this->avr_load_status = (ctrlm_rf4ce_controller_irdb_status_t::load_status)buf[14];
@@ -208,6 +207,7 @@ ctrlm_rf4ce_rib_attr_t::status ctrlm_rf4ce_controller_irdb_status_t::read_rib(ct
     ctrlm_rf4ce_rib_attr_t::status ret = ctrlm_rf4ce_rib_attr_t::status::FAILURE;
     if(data && len) {
         if(*len >= CONTROLLER_IRDB_STATUS_LEN) {
+            memset(data, 0, (*len >= CONTROLLER_IRDB_STATUS_EXTENDED_LEN) ? CONTROLLER_IRDB_STATUS_EXTENDED_LEN : CONTROLLER_IRDB_STATUS_LEN);
             data[0] = this->flags;
             this->irdb_string_tv.copy(&data[1], 5);
             this->irdb_string_avr.copy(&data[7], 5);
@@ -237,14 +237,8 @@ ctrlm_rf4ce_rib_attr_t::status ctrlm_rf4ce_controller_irdb_status_t::write_rib(c
         if(len == CONTROLLER_IRDB_STATUS_LEN || len == CONTROLLER_IRDB_STATUS_EXTENDED_LEN) {
             ctrlm_rf4ce_controller_irdb_status_t temp(*this);
             this->flags               = data[0];
-            this->irdb_string_tv      = std::string(&data[1]);
-            if(this->irdb_string_tv.length() > 6) {
-                this->irdb_string_tv = this->irdb_string_tv.substr(6);
-            }
-            this->irdb_string_avr     = std::string(&data[7]);
-            if(this->irdb_string_avr.length() > 6) {
-                this->irdb_string_avr = this->irdb_string_avr.substr(6);
-            }
+            this->irdb_string_tv.assign(&data[CONTROLLER_IRDB_STATUS_TV_OFFSET], strnlen(&data[CONTROLLER_IRDB_STATUS_TV_OFFSET], CONTROLLER_IRDB_STATUS_CODE_LEN));
+            this->irdb_string_avr.assign(&data[CONTROLLER_IRDB_STATUS_AVR_OFFSET], strnlen(&data[CONTROLLER_IRDB_STATUS_AVR_OFFSET], CONTROLLER_IRDB_STATUS_CODE_LEN));
             if(len == 15) {
                 this->tv_load_status  = (ctrlm_rf4ce_controller_irdb_status_t::load_status)data[13];
                 this->avr_load_status = (ctrlm_rf4ce_controller_irdb_status_t::load_status)data[14];
@@ -347,6 +341,7 @@ ctrlm_rf4ce_rib_attr_t::status ctrlm_rf4ce_controller_ir_rf_database_status_t::r
                 } else {
                     data[0] = this->ir_rf_status;
                 }
+                *len = IR_RF_STATUS_LEN;
                 ret = ctrlm_rf4ce_rib_attr_t::status::SUCCESS;
             } else { // Normal Read
                 data[0] = this->ir_rf_status;

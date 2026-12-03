@@ -47,6 +47,7 @@
 #include "ctrlm_utils.h"
 #include "ctrlm_rcu.h"
 #include "ctrlm_rf4ce_network.h"
+#include "ctrlm_device_update.h"
 #include "ctrlm_database.h"
 #include "ctrlm_recovery.h"
 #include "json_config.h"
@@ -272,6 +273,8 @@ ctrlm_obj_network_rf4ce_t::ctrlm_obj_network_rf4ce_t(ctrlm_network_type_t type, 
    g_atomic_int_set(&binding_in_progress_, FALSE);
    binding_in_progress_tag_ = 0;
    binding_in_progress_timeout_ = JSON_INT_VALUE_NETWORK_RF4CE_BINDING_STATE_TIMEOUT;
+   autobind_pair_controller_id_ = CTRLM_HAL_CONTROLLER_ID_INVALID;
+   autobind_pair_timeout_tag_   = 0;
 
    safec_rc = memset_s(&target_irdb_status_, sizeof(target_irdb_status_t), 0, sizeof(target_irdb_status_t));
    ERR_CHK(safec_rc);
@@ -3406,7 +3409,7 @@ void ctrlm_obj_network_rf4ce_t::ind_process_voice_session_request(void *data, in
                                                           sw_version.to_string().c_str(), hw_version.to_string().c_str(), 
                                                           (((double)battery_status.get_voltage_loaded()) *  4.0 / 255), command_status,
                                                           &dqm->timestamp, &cb_confirm_voice_obj, &cb_confirm_param,
-                                                          false, false, audio_start_cb, &start_audio_params);
+                                                          false, true, audio_start_cb, &start_audio_params);
 
    if(!start_audio_params.m_started) {
        start_audio_params.m_cb_confirm_voice_obj = cb_confirm_voice_obj;
@@ -3531,6 +3534,8 @@ void ctrlm_obj_network_rf4ce_t::ind_process_voice_session_stop(void *data, int s
    stats.rf_channel     = network_stats.rf_channel;
    stats.audio_duration = 0;
    stats.start_lag      = 0;
+   stats.time_key_down  = NULL;
+   stats.time_key_up    = NULL;
 
    signed long long startAudioLag = ctrlm_timestamp_subtract_ms(timestamp_voice_session_request_, timestamp_voice_first_packet_);
 

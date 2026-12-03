@@ -70,9 +70,6 @@
 #include "rf4ce/ctrlm_rf4ce_network.h"
 #include "ctrlm_device_update.h"
 #include "ctrlm_vendor_network_factory.h"
-#include "dsMgr.h"
-#include "dsRpc.h"
-#include "dsDisplay.h"
 #include <systemd/sd-daemon.h>
 #include <systemd/sd-bus.h>
 #include "xr_voice_sdk.h"
@@ -2476,6 +2473,10 @@ gpointer ctrlm_main_thread(gpointer param) {
             }
 
             ctrlm_configuration_complete(hdr->network_id, dqm->controller_id, obj_net->ctrlm_controller_type_get(dqm->controller_id), obj_net->ctrlm_binding_type_get(dqm->controller_id), &status, dqm->result);
+            if(dqm->result != CTRLM_RCU_CONFIGURATION_RESULT_SUCCESS) {
+               obj_net->set_rf_pair_state(CTRLM_RF_PAIR_STATE_FAILED);
+               obj_net->iarm_event_rcu_status();
+            }
             break;
          }
          case CTRLM_MAIN_QUEUE_MSG_TYPE_NETWORK_PROPERTY_SET: {

@@ -112,7 +112,6 @@ echo "Creating stub headers"
 HEADERS_DIR="$GITHUB_WORKSPACE/ci/headers"
 mkdir -p "${HEADERS_DIR}"
 mkdir -p "${HEADERS_DIR}/rdk/iarmbus"
-mkdir -p "${HEADERS_DIR}/rdk/ds"
 mkdir -p "${HEADERS_DIR}/rdk/iarmmgrs-hal"
 
 # Stage rdkversion.h before building xr-voice-sdk.
@@ -172,24 +171,6 @@ cp "$POWER_HAL_DIR/include/plat_power.h" rdk/iarmmgrs-hal/pwrMgr.h
 [ -f rdk/iarmmgrs-hal/deepSleepMgr.h ]
 [ -f rdk/iarmmgrs-hal/pwrMgr.h ]
 
-# Device settings headers (empty stubs; ctrlm includes them but uses no device settings symbols)
-touch rdk/ds/audioOutputPort.hpp
-touch rdk/ds/dsDisplay.h
-touch rdk/ds/dsError.h
-touch rdk/ds/dsMgr.h
-touch rdk/ds/dsRpc.h
-touch rdk/ds/dsTypes.h
-touch rdk/ds/dsUtl.h
-touch rdk/ds/exception.hpp
-touch rdk/ds/host.hpp
-touch rdk/ds/manager.hpp
-touch rdk/ds/videoOutputPort.hpp
-touch rdk/ds/videoOutputPortConfig.hpp
-touch rdk/ds/videoOutputPortType.hpp
-touch rdk/ds/videoResolution.hpp
-touch rdk/ds/frontPanelIndicator.hpp
-touch rdk/ds/frontPanelConfig.hpp
-
 # rfcapi.h (types provided via -include Rfc.h)
 touch rfcapi.h
 
@@ -224,8 +205,8 @@ void __stub_placeholder(void) {}
 STUB_EOF
 
 # Build stub .so files for libraries still linked in CI.
-# nopoll and dshalcli are factory-only but still linked unconditionally.
-for lib in rdkversion IARMBus ds nopoll dshalcli rfcapi secure_wrapper evdev; do
+# nopoll is factory-only but still linked unconditionally.
+for lib in rdkversion IARMBus nopoll rfcapi secure_wrapper evdev; do
     gcc -shared -fPIC -o "${STUB_LIB_DIR}/lib${lib}.so" /tmp/stub.c
 done
 

@@ -678,13 +678,13 @@ void ctrlm_ble_rcu_interface_t::handleDeepsleep(bool wakingUp)
             m_adapter->reconnectAllDevices();
         }
 
+    }
 
-        ctrlm_ble_key_queue_msg_header_t msg;
-        msg.type = CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_WAKEUP;
-        ctrlm_utils_queue_msg_push(m_keyThreadMsgQ, (const char *)&msg, sizeof(msg));
+    ctrlm_ble_key_queue_msg_header_t msg;
+    msg.type = wakingUp ? CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_WAKEUP : CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_ENTER;
+    ctrlm_utils_queue_msg_push(m_keyThreadMsgQ, (const char *)&msg, sizeof(msg));
 
-    } else {
-
+    if(!wakingUp) {
         // We are going into deepsleep, clean up
         shutdown();
     }
@@ -1047,7 +1047,7 @@ bool ctrlm_ble_rcu_interface_t::getAudioFormat(uint64_t ieee_address, ctrlm_hal_
     return(false);
 }
 
-bool ctrlm_ble_rcu_interface_t::startAudioStreaming(uint64_t ieee_address, ctrlm_hal_ble_VoiceEncoding_t encoding, ctrlm_hal_ble_VoiceStreamEnd_t streamEnd, int &fd)
+bool ctrlm_ble_rcu_interface_t::startAudioStreaming(uint64_t ieee_address, ctrlm_hal_ble_VoiceEncoding_t encoding, ctrlm_hal_ble_VoiceStreamEnd_t streamEnd, int &fd, uint32_t durationMax)
 {
     BleAddress address(ieee_address);
 
@@ -1093,8 +1093,7 @@ bool ctrlm_ble_rcu_interface_t::startAudioStreaming(uint64_t ieee_address, ctrlm
             //     InvalidEncoding
             // };
 
-            uint32_t durationMax = 0;
-            if(streamEnd == CTRLM_HAL_BLE_VOICE_STREAM_END_ON_AUDIO_DURATION) {
+            if(durationMax == 0 && streamEnd == CTRLM_HAL_BLE_VOICE_STREAM_END_ON_AUDIO_DURATION) {
                 durationMax = m_parVoiceEosTimeout;
             }
 
@@ -1676,6 +1675,7 @@ void *KeyMonitorThread(void *data)
     int nfds = -1;
     errno_t safec_rc = -1;
     bool running = true;
+    bool inputDevicesEnabled = true;
     char msg[CTRLM_BLE_KEY_MSG_QUEUE_MSG_SIZE_MAX];
 
     // Unblock the caller that launched this thread
@@ -1687,14 +1687,26 @@ void *KeyMonitorThread(void *data)
         FD_ZERO(&rfds);
         FD_SET(metadata->m_keyThreadMsgQ, &rfds);
         nfds = metadata->m_keyThreadMsgQ;
-        FindRcuInputDevices(metadata, rcuKeypressFds, rfds, nfds);
+        if (inputDevicesEnabled) {
+            FindRcuInputDevices(metadata, rcuKeypressFds, rfds, nfds);
+        }
         nfds++;
 
         int ret = select(nfds, &rfds, NULL, NULL, NULL);
         if (ret < 0) {
             int errsv = errno;
-            XLOGD_DEBUG("select() failed: error = <%d>, <%s>", errsv, strerror(errsv));
-            continue;
+            if (errsv == EINTR) {
+                continue;
+            }
+            XLOGD_ERROR("select() failed: error = <%d>, <%s>", errsv, strerror(errsv));
+            for (auto &rcu : rcuKeypressFds) {
+                if (rcu.second >= 0) {
+                    close(rcu.second);
+                    rcu.second = -1;
+                }
+            }
+            usleep(200000);
+	    continue;
         }
 
         if(FD_ISSET(metadata->m_keyThreadMsgQ, &rfds)) {
@@ -1733,8 +1745,11 @@ void *KeyMonitorThread(void *data)
                         }
                         break;
                     }
+                    case CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_ENTER:
                     case CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_WAKEUP: {
-                        XLOGD_INFO("message type CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_WAKEUP");
+                        XLOGD_INFO("Handling %s", hdr->type == CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_ENTER ? "DEEPSLEEP_ENTER" : "DEEPSLEEP_WAKEUP");
+
+                        inputDevicesEnabled = (hdr->type == CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_WAKEUP);
 
                         for (auto &rcu : rcuKeypressFds) {
                             if (rcu.second >= 0) {

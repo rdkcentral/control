@@ -68,6 +68,10 @@ git -C rdk-halif-deepsleep_manager sparse-checkout set include
 git clone --depth 1 --filter=blob:none --sparse https://github.com/rdkcentral/rdk-halif-power_manager.git
 git -C rdk-halif-power_manager sparse-checkout set include
 
+# No release on main yet; switch to a tag once rdk-halif-irdb is released
+git clone --depth 1 --filter=blob:none --sparse --branch develop https://github.com/rdkcentral/rdk-halif-irdb.git
+git -C rdk-halif-irdb sparse-checkout set include
+
 git clone --depth 1 --filter=blob:none --sparse --branch develop https://github.com/rdkcentral/rdkversion.git
 git -C rdkversion sparse-checkout set src
 
@@ -101,6 +105,7 @@ cd "${GITHUB_WORKSPACE}"
 IARMMGRS_DIR="$GITHUB_WORKSPACE/iarmmgrs"
 DEEPSLEEP_HAL_DIR="$GITHUB_WORKSPACE/rdk-halif-deepsleep_manager"
 POWER_HAL_DIR="$GITHUB_WORKSPACE/rdk-halif-power_manager"
+IRDB_HAL_DIR="$GITHUB_WORKSPACE/rdk-halif-irdb"
 RDKVERSION_DIR="$GITHUB_WORKSPACE/rdkversion"
 SAFEC_WRAPPER_DIR="$GITHUB_WORKSPACE/meta-rdk-oss-reference/recipes-common/safec-common-wrapper/files"
 
@@ -116,6 +121,9 @@ mkdir -p "${HEADERS_DIR}/rdk/iarmmgrs-hal"
 
 # Stage rdkversion.h before building xr-voice-sdk.
 cp "$RDKVERSION_DIR/src/rdkversion.h" "$HEADERS_DIR/rdkversion.h"
+
+# IRDB plugin interface header from rdk-halif-irdb
+cp "$IRDB_HAL_DIR/include/ctrlm_irdb_plugin.h" "$HEADERS_DIR/ctrlm_irdb_plugin.h"
 
 # safec_lib.h — both xr-voice-sdk and ctrlm source include this unconditionally.
 # With real safeclib built above (no SAFEC_DUMMY_API define), its own #ifndef

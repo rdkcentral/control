@@ -115,6 +115,7 @@ include_directories( ${CMAKE_CURRENT_BINARY_DIR}
                      ${CMAKE_SYSROOT}/usr/include/rdk/iarmbus
                      ${CMAKE_SYSROOT}/usr/include/nopoll
                      ${CMAKE_SYSROOT}/usr/include/rdk/iarmmgrs-hal
+                     ${CMAKE_SYSROOT}/usr/include/rdk/halif/ctrlm/irdb
                      ${CMAKE_SYSROOT}/usr/include/wdmp-c
                      ${CMAKE_SYSROOT}/usr/include/WPEFramework
                      ${CMAKE_SYSROOT}/usr/include/breakpad

@@ -472,6 +472,10 @@ void ctrlm_obj_controller_ble_t::setWakeupCustomList(int *list, int size) {
       XLOGD_ERROR("list is NULL");
       return;
    }
+   if (size < 0 || size > CTRLM_WAKEUP_CONFIG_LIST_MAX_SIZE) {
+      XLOGD_ERROR("invalid custom list size <%d>", size);
+      return;
+   }
    wakeup_custom_list_.clear();
    for (int i = 0; i < size; i++) {
       wakeup_custom_list_.push_back(list[i]);

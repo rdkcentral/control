@@ -48,6 +48,21 @@ ctrlm_ble_iarm_call_t ctrlm_ble_iarm_calls[] = {
 // Keep state since we do not want to service calls on termination
 static volatile int running = 0;
 
+// These calls dispatch BLE-only network methods, so they must only ever run on the BLE network.
+// CTRLM_MAIN_NETWORK_ID_ALL resolves to the BLE network; any other non-BLE id is rejected.
+static bool ctrlm_ble_iarm_network_id_resolve(ctrlm_network_id_t requested, ctrlm_network_id_t *resolved) {
+   ctrlm_network_id_t network_id = requested;
+   if(network_id == CTRLM_MAIN_NETWORK_ID_ALL) {
+      network_id = ctrlm_network_id_get(CTRLM_NETWORK_TYPE_BLUETOOTH_LE);
+   }
+   if(ctrlm_network_type_get(network_id) != CTRLM_NETWORK_TYPE_BLUETOOTH_LE) {
+      XLOGD_ERROR("network id <%u> is not a BLE network", requested);
+      return(false);
+   }
+   *resolved = network_id;
+   return(true);
+}
+
 bool ctrlm_ble_iarm_init(void) {
    IARM_Result_t result;
    guint index;
@@ -87,6 +102,12 @@ IARM_Result_t ctrlm_main_iarm_call_get_rcu_unpair_reason(void *arg) {
    }
    XLOGD_DEBUG("params->network_id = <%d>", params->network_id);
 
+   ctrlm_network_id_t network_id;
+   if(!ctrlm_ble_iarm_network_id_resolve(params->network_id, &network_id)) {
+      params->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
+      return(IARM_RESULT_SUCCESS);
+   }
+
    // Signal completion of the operation
    sem_t semaphore;
    sem_init(&semaphore, 0, 0);
@@ -99,7 +120,7 @@ IARM_Result_t ctrlm_main_iarm_call_get_rcu_unpair_reason(void *arg) {
    msg.params->result    = CTRLM_IARM_CALL_RESULT_ERROR;
    msg.semaphore         = &semaphore;
 
-   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_ble_t::req_process_get_rcu_unpair_reason, &msg, sizeof(msg), NULL, params->network_id);
+   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_ble_t::req_process_get_rcu_unpair_reason, &msg, sizeof(msg), NULL, network_id);
 
    // Wait for the result semaphore to be signaled
    sem_wait(&semaphore);
@@ -121,6 +142,12 @@ IARM_Result_t ctrlm_main_iarm_call_get_rcu_reboot_reason(void *arg) {
    }
    XLOGD_DEBUG("params->network_id = <%d>", params->network_id);
 
+   ctrlm_network_id_t network_id;
+   if(!ctrlm_ble_iarm_network_id_resolve(params->network_id, &network_id)) {
+      params->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
+      return(IARM_RESULT_SUCCESS);
+   }
+
    // Signal completion of the operation
    sem_t semaphore;
    sem_init(&semaphore, 0, 0);
@@ -133,7 +160,7 @@ IARM_Result_t ctrlm_main_iarm_call_get_rcu_reboot_reason(void *arg) {
    msg.params->result    = CTRLM_IARM_CALL_RESULT_ERROR;
    msg.semaphore         = &semaphore;
 
-   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_ble_t::req_process_get_rcu_reboot_reason, &msg, sizeof(msg), NULL, params->network_id);
+   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_ble_t::req_process_get_rcu_reboot_reason, &msg, sizeof(msg), NULL, network_id);
 
    // Wait for the result semaphore to be signaled
    sem_wait(&semaphore);
@@ -155,6 +182,12 @@ IARM_Result_t ctrlm_main_iarm_call_get_rcu_last_wakeup_key(void *arg) {
    }
    XLOGD_DEBUG("params->network_id = <%d>", params->network_id);
 
+   ctrlm_network_id_t network_id;
+   if(!ctrlm_ble_iarm_network_id_resolve(params->network_id, &network_id)) {
+      params->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
+      return(IARM_RESULT_SUCCESS);
+   }
+
    // Signal completion of the operation
    sem_t semaphore;
    sem_init(&semaphore, 0, 0);
@@ -167,7 +200,7 @@ IARM_Result_t ctrlm_main_iarm_call_get_rcu_last_wakeup_key(void *arg) {
    msg.params->result    = CTRLM_IARM_CALL_RESULT_ERROR;
    msg.semaphore         = &semaphore;
 
-   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_ble_t::req_process_get_rcu_last_wakeup_key, &msg, sizeof(msg), NULL, params->network_id);
+   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_ble_t::req_process_get_rcu_last_wakeup_key, &msg, sizeof(msg), NULL, network_id);
 
    // Wait for the result semaphore to be signaled
    sem_wait(&semaphore);
@@ -189,6 +222,12 @@ IARM_Result_t ctrlm_main_iarm_call_send_rcu_action(void *arg) {
    }
    XLOGD_DEBUG("params->network_id = <%d>", params->network_id);
 
+   ctrlm_network_id_t network_id;
+   if(!ctrlm_ble_iarm_network_id_resolve(params->network_id, &network_id)) {
+      params->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
+      return(IARM_RESULT_SUCCESS);
+   }
+
    // Signal completion of the operation
    sem_t semaphore;
    sem_init(&semaphore, 0, 0);
@@ -201,7 +240,7 @@ IARM_Result_t ctrlm_main_iarm_call_send_rcu_action(void *arg) {
    msg.params->result    = CTRLM_IARM_CALL_RESULT_ERROR;
    msg.semaphore         = &semaphore;
 
-   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_ble_t::req_process_send_rcu_action, &msg, sizeof(msg), NULL, params->network_id);
+   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_ble_t::req_process_send_rcu_action, &msg, sizeof(msg), NULL, network_id);
 
    // Wait for the result semaphore to be signaled
    sem_wait(&semaphore);
@@ -223,6 +262,12 @@ IARM_Result_t ctrlm_main_iarm_call_get_ir_protocol_support(void *arg) {
    }
    XLOGD_DEBUG("params->network_id = <%d>", params->network_id);
 
+   ctrlm_network_id_t network_id;
+   if(!ctrlm_ble_iarm_network_id_resolve(params->network_id, &network_id)) {
+      params->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
+      return(IARM_RESULT_SUCCESS);
+   }
+
    // Signal completion of the operation
    sem_t semaphore;
    sem_init(&semaphore, 0, 0);
@@ -236,7 +281,7 @@ IARM_Result_t ctrlm_main_iarm_call_get_ir_protocol_support(void *arg) {
    msg.params->result    = CTRLM_IARM_CALL_RESULT_ERROR;
    msg.semaphore         = &semaphore;
 
-   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_ble_t::req_process_get_ir_protocol_support, &msg, sizeof(msg), NULL, params->network_id);
+   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_ble_t::req_process_get_ir_protocol_support, &msg, sizeof(msg), NULL, network_id);
 
    // Wait for the result semaphore to be signaled
    sem_wait(&semaphore);
@@ -258,6 +303,12 @@ IARM_Result_t ctrlm_main_iarm_call_set_ir_protocol_control(void *arg) {
    }
    XLOGD_DEBUG("params->network_id = <%d>", params->network_id);
 
+   ctrlm_network_id_t network_id;
+   if(!ctrlm_ble_iarm_network_id_resolve(params->network_id, &network_id)) {
+      params->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
+      return(IARM_RESULT_SUCCESS);
+   }
+
    // Signal completion of the operation
    sem_t semaphore;
    sem_init(&semaphore, 0, 0);
@@ -270,7 +321,7 @@ IARM_Result_t ctrlm_main_iarm_call_set_ir_protocol_control(void *arg) {
    msg.params->result    = CTRLM_IARM_CALL_RESULT_ERROR;
    msg.semaphore         = &semaphore;
 
-   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_ble_t::req_process_set_ir_protocol_control, &msg, sizeof(msg), NULL, params->network_id);
+   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_ble_t::req_process_set_ir_protocol_control, &msg, sizeof(msg), NULL, network_id);
 
    // Wait for the result semaphore to be signaled
    sem_wait(&semaphore);

@@ -455,7 +455,7 @@ ctrlm_rf4ce_rib_attr_t::status ctrlm_rf4ce_voice_command_status_t::read_rib(ctrl
         if(*len >= VOICE_COMMAND_STATUS_LEN_OLD) {
             data[0] = this->vcs & 0xFF;
             if(*len >= VOICE_COMMAND_STATUS_LEN_NEW) {
-                memset(&data[1], 0, *len-1);
+                memset(&data[1], 0, VOICE_COMMAND_STATUS_LEN_NEW - 1);
                 data[1] = this->flags & 0xFF;
                 if(this->vcs == ctrlm_rf4ce_voice_command_status_t::status::TV_AVR_COMMAND) {
                     data[2] = this->tac & 0xFF;

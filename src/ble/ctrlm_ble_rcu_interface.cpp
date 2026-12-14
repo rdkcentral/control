@@ -21,7 +21,9 @@
 #include "ctrlm_ble_rcu_interface.h"
 #include "ctrlm_ble_utils.h"
 #include "ctrlm_voice_obj.h"
-
+#include <time.h>
+#include <errno.h>
+#include <mutex>
 
 #define CTRLM_BLE_KEY_MSG_QUEUE_MSG_MAX         (10)
 #define CTRLM_BLE_KEY_MSG_QUEUE_MSG_SIZE_MAX    (sizeof(ctrlm_ble_key_queue_device_changed_msg_t))
@@ -29,6 +31,9 @@
 #define KEY_INPUT_DEVICE_BASE_DIR    "/dev/input/"
 #define KEY_INPUT_DEVICE_BASE_FILE   "event"
 
+// Overall bound for a caller waiting on a sendRcuAction() reply (e.g. factory reset).
+// Slave latency of the remote is 5s so give a little bit extra buffer
+#define CTRLM_BLE_RCU_ACTION_REPLY_TIMEOUT_SEC   (8)
 
 using namespace std;
 
@@ -40,6 +45,59 @@ static void FindRcuInputDevices(ctrlm_ble_rcu_interface_t *metadata,
                                 std::map <BleAddress, int> &rcuKeypressFds, 
                                 fd_set &rfds, 
                                 int &nfds);
+
+namespace {
+
+// Heap-owned (not caller-stack) so a reply that arrives after the bounded wait below
+// gives up can still complete safely without touching an already-returned stack frame.
+struct BleRcuBoundedReply {
+    sem_t semaphore;
+    bool  semaphore_valid = false;
+    bool  success = false;
+    // Guards the fd-ownership handoff between a timed-out caller and a late reply handler.
+    std::mutex lock;
+    bool  abandoned = false;
+    ~BleRcuBoundedReply() { if (semaphore_valid) { sem_destroy(&semaphore); } }
+    void post() { if (semaphore_valid) { sem_post(&semaphore); } }
+};
+
+std::shared_ptr<BleRcuBoundedReply> ble_rcu_bounded_reply_create(bool initSemaphore = true)
+{
+    auto result = std::make_shared<BleRcuBoundedReply>();
+    if (initSemaphore) {
+        if (sem_init(&result->semaphore, 0, 0) == 0) {
+            result->semaphore_valid = true;
+        } else {
+            XLOGD_ERROR("Failed to initialize reply semaphore");
+        }
+    }
+    return result;
+}
+
+// Waits up to timeoutSec for the semaphore to be posted. Returns false on timeout.
+bool ble_rcu_bounded_reply_wait(const std::shared_ptr<BleRcuBoundedReply> &result, int timeoutSec)
+{
+    if (!result || !result->semaphore_valid) {
+        return false;
+    }
+
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        XLOGD_ERROR("unable to get time");
+        return false;
+    }
+    ts.tv_sec += timeoutSec;
+
+    int rc;
+    do {
+        errno = 0;
+        rc = sem_timedwait(&result->semaphore, &ts);
+    } while (rc == -1 && errno == EINTR);
+
+    return (rc == 0);
+}
+
+} // namespace
 
 
 
@@ -120,6 +178,14 @@ void ctrlm_ble_rcu_interface_t::shutdown()
         m_controller->shutdown();
     }
 
+    // Tell ctrlm_ble_key_m to drop every managed device before destructing the controller/adapter.
+    // Without this, the key monitor thread is left polling an fd that bluez destroys.
+    if (m_controller) {
+        for (const BleAddress &address : m_controller->managedDevices()) {
+            removeDeviceKeyMonitorThread(address);
+        }
+    }
+
     // delete the adapter and controller when going into deepsleep so that we don't
     // get notified of the remote disconnection that occurs when going to sleep.
     // Upon waking, these will be re-initialized.
@@ -173,10 +239,7 @@ void ctrlm_ble_rcu_interface_t::initialize()
             {
                 XLOGD_DEBUG("deviceRemovedSlot %s", address.toString().c_str());
 
-                ctrlm_ble_key_queue_device_changed_msg_t msg;
-                msg.header.type = CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEVICE_REMOVED;
-                msg.address = address;
-                ctrlm_utils_queue_msg_push(m_keyThreadMsgQ, (const char *)&msg, sizeof(msg));
+                removeDeviceKeyMonitorThread(address);
 
                 ctrlm_hal_ble_IndUnPaired_params_t params;
                 params.ieee_address = address.toUInt64();
@@ -283,9 +346,11 @@ bool ctrlm_ble_rcu_interface_t::handleAddedDevice(const BleAddress &address)
         {
             XLOGD_INFO("BLE RCU %s connected changed to <%s>", address.toString().c_str(), connected ? "TRUE" : "FALSE");
 
-            if (connected) {
-                if (m_keyMonitorThread.running) {
+            if (m_keyMonitorThread.running) {
+                if (connected) {
                     addNewDeviceKeyMonitorThread(address);
+                } else {
+                    removeDeviceKeyMonitorThread(address);
                 }
             }
 
@@ -613,13 +678,13 @@ void ctrlm_ble_rcu_interface_t::handleDeepsleep(bool wakingUp)
             m_adapter->reconnectAllDevices();
         }
 
+    }
 
-        ctrlm_ble_key_queue_msg_header_t msg;
-        msg.type = CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_WAKEUP;
-        ctrlm_utils_queue_msg_push(m_keyThreadMsgQ, (const char *)&msg, sizeof(msg));
+    ctrlm_ble_key_queue_msg_header_t msg;
+    msg.type = wakingUp ? CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_WAKEUP : CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_ENTER;
+    ctrlm_utils_queue_msg_push(m_keyThreadMsgQ, (const char *)&msg, sizeof(msg));
 
-    } else {
-
+    if(!wakingUp) {
         // We are going into deepsleep, clean up
         shutdown();
     }
@@ -772,32 +837,30 @@ bool ctrlm_ble_rcu_interface_t::unpairDevice(uint64_t ieee_address)
 
 bool ctrlm_ble_rcu_interface_t::findMe(uint64_t ieee_address, ctrlm_fmr_alarm_level_t level)
 {
-    // This method will wait for the operation to complete, so init a semaphore
-    sem_t semaphore;
-    
-    bool success = false;
+    BleAddress address(ieee_address);
+
+    // Bounded so a stalled GATT teardown can't hang the caller forever.
+    auto result = ble_rcu_bounded_reply_create();
 
     // lambda invoked when the request returns
-    auto replyHandler = [this, &semaphore, &success](PendingReply<> *reply) mutable
+    auto replyHandler = [result](PendingReply<> *reply) mutable
         {
             // check for errors (only for logging)
             if (reply->isError()) {
                 XLOGD_ERROR("findMe failed due to <%s>", reply->errorMessage().c_str());
-                success = false;
+                result->success = false;
             } else {
                 XLOGD_DEBUG("findMe succeeded");
-                success = true;
+                result->success = true;
             }
-            sem_post(&semaphore);
+            result->post();
         };
 
 
-    BleAddress address(ieee_address);
     XLOGD_INFO("triggering \"find me\" operation on remote %s", address.toString().c_str());
     if (m_controller) {
         const auto device = m_controller->managedDevice(address);
         if (device) {
-            sem_init(&semaphore, 0, 0);
             device->findMe((uint8_t)level, PendingReply<>(m_isAlive, replyHandler));
         } else {
             return false;
@@ -807,34 +870,34 @@ bool ctrlm_ble_rcu_interface_t::findMe(uint64_t ieee_address, ctrlm_fmr_alarm_le
     }
 
     // Wait for the result semaphore to be signaled
-    sem_wait(&semaphore);
-    sem_destroy(&semaphore);
+    if (!ble_rcu_bounded_reply_wait(result, CTRLM_BLE_RCU_ACTION_REPLY_TIMEOUT_SEC)) {
+        XLOGD_ERROR("timed out waiting for findMe reply on remote %s", address.toString().c_str());
+        return false;
+    }
 
-    return success;
+    return result->success;
 }
 
 bool ctrlm_ble_rcu_interface_t::sendRcuAction(uint64_t ieee_address, ctrlm_ble_RcuAction_t action, bool waitForReply)
 {
-    // This method will wait for the operation to complete, so init a semaphore
-    sem_t semaphore;
-
-    bool success = false;
-
     BleAddress address(ieee_address);
 
+    // Bounded so a stalled GATT teardown can't hang the caller forever.
+    auto result = ble_rcu_bounded_reply_create(waitForReply);
+
     // lambda invoked when the request returns
-    auto replyHandler = [this, &semaphore, &success, waitForReply, action, address](PendingReply<> *reply) mutable
+    auto replyHandler = [result, waitForReply, action, address](PendingReply<> *reply) mutable
         {
             // check for errors (only for logging)
             if (reply->isError()) {
                 XLOGD_ERROR("sendRcuAction failed due to <%s>", reply->errorMessage().c_str());
-                success = false;
+                result->success = false;
             } else {
-                XLOGD_INFO("RCU action %s successfully sent to remote %s", 
+                XLOGD_INFO("RCU action %s successfully sent to remote %s",
                         ctrlm_ble_rcu_action_str(action), address.toString().c_str());
-                success = true;
+                result->success = true;
             }
-            if (waitForReply) { sem_post(&semaphore); }
+            if (waitForReply) { result->post(); }
         };
 
 
@@ -845,8 +908,6 @@ bool ctrlm_ble_rcu_interface_t::sendRcuAction(uint64_t ieee_address, ctrlm_ble_R
     if (m_controller) {
         const auto device = m_controller->managedDevice(address);
         if (device) {
-            if (waitForReply) { sem_init(&semaphore, 0, 0); }
-            success = true;
             device->sendRcuAction((uint8_t)action, PendingReply<>(m_isAlive, replyHandler));
         } else {
             return false;
@@ -855,13 +916,19 @@ bool ctrlm_ble_rcu_interface_t::sendRcuAction(uint64_t ieee_address, ctrlm_ble_R
         return false;
     }
 
-    // Wait for the result semaphore to be signaled
-    if (waitForReply) { 
-        sem_wait(&semaphore);
-        sem_destroy(&semaphore);
+    if (!waitForReply) {
+        return true;
     }
 
-    return success;
+    // Wait for the result semaphore to be signaled, bounded so a stuck GATT teardown
+    // can't hang the caller forever.
+    if (!ble_rcu_bounded_reply_wait(result, CTRLM_BLE_RCU_ACTION_REPLY_TIMEOUT_SEC)) {
+        XLOGD_ERROR("timed out waiting for RCU action %s reply on remote %s",
+                ctrlm_ble_rcu_action_str(action), address.toString().c_str());
+        return false;
+    }
+
+    return result->success;
 }
 
 bool ctrlm_ble_rcu_interface_t::writeAdvertisingConfig(uint64_t ieee_address, 
@@ -869,36 +936,31 @@ bool ctrlm_ble_rcu_interface_t::writeAdvertisingConfig(uint64_t ieee_address,
                                                        int *customList,
                                                        int customListSize)
 {
-    // This method will wait for the operation to complete, so init a semaphore
-    sem_t semaphore;
-    
-    bool success = false;
-    
     BleAddress address(ieee_address);
 
+    // Bounded so a stalled GATT teardown can't hang the caller forever.
+    auto result = ble_rcu_bounded_reply_create();
+
     // lambda invoked when the request returns
-    auto replyHandler = [this, &semaphore, &success, address](PendingReply<> *reply) mutable
+    auto replyHandler = [result, address](PendingReply<> *reply) mutable
         {
             // check for errors (only for logging)
             if (reply->isError()) {
                 XLOGD_ERROR("%s: writeAdvertisingConfig failed due to <%s>", 
                         address.toString().c_str(), reply->errorMessage().c_str());
-                success = false;
+                result->success = false;
             } else {
                 XLOGD_INFO("successfully wrote RCU advertising config on remote %s", address.toString().c_str());
-                success = true;
+                result->success = true;
             }
-            sem_post(&semaphore);
+            result->post();
         };
 
 
     XLOGD_INFO("writing RCU advertising config on remote %s", address.toString().c_str());
-
     if (m_controller) {
         const auto device = m_controller->managedDevice(address);
         if (device) {
-
-            sem_init(&semaphore, 0, 0);
 
             vector<uint8_t> listConverted;
             if (config == CTRLM_RCU_WAKEUP_CONFIG_CUSTOM && customList != NULL) {
@@ -909,13 +971,19 @@ bool ctrlm_ble_rcu_interface_t::writeAdvertisingConfig(uint64_t ieee_address,
             }
             device->writeAdvertisingConfig((uint8_t)config, listConverted, PendingReply<>(m_isAlive, replyHandler));
 
-
-            // Wait for the result semaphore to be signaled
-            sem_wait(&semaphore);
-            sem_destroy(&semaphore);
+            // Wait for the result semaphore to be signaled, bounded so a stuck GATT teardown
+            // can't hang the caller forever.
+            if (!ble_rcu_bounded_reply_wait(result, CTRLM_BLE_RCU_ACTION_REPLY_TIMEOUT_SEC)) {
+                XLOGD_ERROR("timed out waiting for writeAdvertisingConfig reply on remote %s", address.toString().c_str());
+                return false;
+            }
+        } else {
+            return false;
         }
+    } else {
+        return false;
     }
-    return success;
+    return result->success;
 }
 
 
@@ -979,38 +1047,45 @@ bool ctrlm_ble_rcu_interface_t::getAudioFormat(uint64_t ieee_address, ctrlm_hal_
     return(false);
 }
 
-bool ctrlm_ble_rcu_interface_t::startAudioStreaming(uint64_t ieee_address, ctrlm_hal_ble_VoiceEncoding_t encoding, ctrlm_hal_ble_VoiceStreamEnd_t streamEnd, int &fd)
+bool ctrlm_ble_rcu_interface_t::startAudioStreaming(uint64_t ieee_address, ctrlm_hal_ble_VoiceEncoding_t encoding, ctrlm_hal_ble_VoiceStreamEnd_t streamEnd, int &fd, uint32_t durationMax)
 {
-    // This method will wait for the operation to complete, so init a semaphore
-    sem_t semaphore;
-    
-    bool success = false;
+    BleAddress address(ieee_address);
+
+    // Bounded so a stalled GATT teardown can't hang the caller forever.
+    auto result = ble_rcu_bounded_reply_create();
+    // fd is heap-owned too so a late reply after timeout can't write to a returned stack frame.
+    auto fdResult = std::make_shared<int>(-1);
 
     // lambda invoked when the request returns
-    auto replyHandler = [this, &semaphore, &success, &fd](PendingReply<int> *reply) mutable
+    auto replyHandler = [result, fdResult](PendingReply<int> *reply) mutable
         {
             // check for errors
             if (reply->isError()) {
                 XLOGD_ERROR("startAudioStreaming failed due to <%s>", reply->errorMessage().c_str());
-                success = false;
+                std::lock_guard<std::mutex> guard(result->lock);
+                result->success = false;
             } else {
-                success = true;
-                fd = reply->result();
-                XLOGD_DEBUG("startAudioStreaming succeeded, fd = %d", fd);
+                int newFd = reply->result();
+                std::lock_guard<std::mutex> guard(result->lock);
+                result->success = true;
+                if (result->abandoned) {
+                    // Caller already timed out and returned; close the fd here so it doesn't leak.
+                    if (newFd >= 0) { close(newFd); }
+                } else {
+                    *fdResult = newFd;
+                    XLOGD_DEBUG("startAudioStreaming succeeded, fd = %d", *fdResult);
+                }
             }
-            sem_post(&semaphore);
+            result->post();
         };
 
 
-    BleAddress address(ieee_address);
     XLOGD_INFO("starting RCU audio streaming on remote %s", address.toString().c_str());
 
     if (m_controller) {
         const auto device = m_controller->managedDevice(address);
         if (device) {
-            
-            sem_init(&semaphore, 0, 0);
-            
+
             // encoding options from startAudioStreaming API:
             // enum Encoding {
             //     ADPCM,
@@ -1018,8 +1093,7 @@ bool ctrlm_ble_rcu_interface_t::startAudioStreaming(uint64_t ieee_address, ctrlm
             //     InvalidEncoding
             // };
 
-            uint32_t durationMax = 0;
-            if(streamEnd == CTRLM_HAL_BLE_VOICE_STREAM_END_ON_AUDIO_DURATION) {
+            if(durationMax == 0 && streamEnd == CTRLM_HAL_BLE_VOICE_STREAM_END_ON_AUDIO_DURATION) {
                 durationMax = m_parVoiceEosTimeout;
             }
 
@@ -1032,45 +1106,54 @@ bool ctrlm_ble_rcu_interface_t::startAudioStreaming(uint64_t ieee_address, ctrlm
         return false;
     }
 
-    // Wait for the result semaphore to be signaled
-    sem_wait(&semaphore);
-    sem_destroy(&semaphore);
+    // Wait for the result semaphore to be signaled, bounded so a stuck GATT teardown
+    // can't hang the caller forever.
+    if (!ble_rcu_bounded_reply_wait(result, CTRLM_BLE_RCU_ACTION_REPLY_TIMEOUT_SEC)) {
+        XLOGD_ERROR("timed out waiting for startAudioStreaming reply on remote %s", address.toString().c_str());
+        // Mark abandoned so a late reply closes its fd instead of leaking it. If the reply
+        // already delivered an fd in the race window, close it here under the same lock.
+        std::lock_guard<std::mutex> guard(result->lock);
+        result->abandoned = true;
+        if (*fdResult >= 0) {
+            close(*fdResult);
+            *fdResult = -1;
+        }
+        return false;
+    }
 
-    return success;
+    if (result->success) {
+        fd = *fdResult;
+    }
+    return result->success;
 }
 bool ctrlm_ble_rcu_interface_t::stopAudioStreaming(uint64_t ieee_address, uint32_t audioDuration)
 {
-    // This method will wait for the operation to complete, so init a semaphore
-    sem_t semaphore;
-    
-    bool success = false;
+    BleAddress address(ieee_address);
+
+    // Bounded so a stalled GATT teardown can't hang the caller forever.
+    auto result = ble_rcu_bounded_reply_create();
 
     // lambda invoked when the request returns
-    auto replyHandler = [this, &semaphore, &success](PendingReply<> *reply) mutable
+    auto replyHandler = [result](PendingReply<> *reply) mutable
         {
             // check for errors
             if (reply->isError()) {
                 XLOGD_ERROR("stopAudioStreaming failed due to <%s>", reply->errorMessage().c_str());
-                success = false;
+                result->success = false;
             } else {
                 XLOGD_DEBUG("stopAudioStreaming succeeded");
-                success = true;
+                result->success = true;
             }
-            sem_post(&semaphore);
+            result->post();
         };
 
 
-    BleAddress address(ieee_address);
     XLOGD_INFO("stopping RCU audio streaming on remote %s", address.toString().c_str());
 
     if (m_controller) {
         const auto device = m_controller->managedDevice(address);
         if (device) {
-
-            sem_init(&semaphore, 0, 0);
-
             device->stopAudioStreaming( audioDuration, PendingReply<>(m_isAlive, replyHandler) );
-            
         } else {
             return false;
         }
@@ -1078,11 +1161,14 @@ bool ctrlm_ble_rcu_interface_t::stopAudioStreaming(uint64_t ieee_address, uint32
         return false;
     }
 
-    // Wait for the result semaphore to be signaled
-    sem_wait(&semaphore);
-    sem_destroy(&semaphore);
+    // Wait for the result semaphore to be signaled, bounded so a stuck GATT teardown
+    // can't hang the caller forever.
+    if (!ble_rcu_bounded_reply_wait(result, CTRLM_BLE_RCU_ACTION_REPLY_TIMEOUT_SEC)) {
+        XLOGD_ERROR("timed out waiting for stopAudioStreaming reply on remote %s", address.toString().c_str());
+        return false;
+    }
 
-    return success;
+    return result->success;
 }
 
 bool ctrlm_ble_rcu_interface_t::getAudioStatus(uint64_t ieee_address, 
@@ -1121,31 +1207,30 @@ bool ctrlm_ble_rcu_interface_t::getFirstAudioDataTime(uint64_t ieee_address, ctr
 
 bool ctrlm_ble_rcu_interface_t::setIrControl(uint64_t ieee_address, uint8_t vendor)
 {
-    // This method will wait for the operation to complete, so init a semaphore
-    sem_t semaphore;
+    BleAddress address(ieee_address);
 
-    bool success = false;
+    // Bounded so a stalled GATT teardown can't hang the caller forever.
+    auto result = ble_rcu_bounded_reply_create();
+
     // lambda invoked when the request returns
-    auto replyHandler = [this, &semaphore, &success](PendingReply<> *reply) mutable
+    auto replyHandler = [result](PendingReply<> *reply) mutable
         {
             // check for errors (only for logging)
             if (reply->isError()) {
                 XLOGD_ERROR("setIrControl failed due to <%s>", reply->errorMessage().c_str());
-                success = false;
+                result->success = false;
             } else {
                 XLOGD_DEBUG("setIrControl succeeded");
-                success = true;
+                result->success = true;
             }
-            sem_post(&semaphore);
+            result->post();
         };
 
-    BleAddress address(ieee_address);
     XLOGD_INFO("writing IR Control characteristic on remote %s", address.toString().c_str());
 
     if (m_controller) {
         const auto device = m_controller->managedDevice(address);
         if (device) {
-            sem_init(&semaphore, 0, 0);
             device->setIrControl(vendor, PendingReply<>(m_isAlive, replyHandler));
         } else {
             return false;
@@ -1154,11 +1239,14 @@ bool ctrlm_ble_rcu_interface_t::setIrControl(uint64_t ieee_address, uint8_t vend
         return false;
     }
 
-    // Wait for the result semaphore to be signaled
-    sem_wait(&semaphore);
-    sem_destroy(&semaphore);
+    // Wait for the result semaphore to be signaled, bounded so a stuck GATT teardown
+    // can't hang the caller forever.
+    if (!ble_rcu_bounded_reply_wait(result, CTRLM_BLE_RCU_ACTION_REPLY_TIMEOUT_SEC)) {
+        XLOGD_ERROR("timed out waiting for setIrControl reply on remote %s", address.toString().c_str());
+        return false;
+    }
 
-    return success;
+    return result->success;
 }
 
 bool ctrlm_ble_rcu_interface_t::programIrSignalWaveforms(uint64_t ieee_address, 
@@ -1358,25 +1446,22 @@ bool ctrlm_ble_rcu_interface_t::startUpgrade(uint64_t ieee_address, const std::s
 
 bool ctrlm_ble_rcu_interface_t::cancelUpgrade(uint64_t ieee_address)
 {
-    // This method will wait for the operation to complete, so init a semaphore
-    sem_t semaphore;
-    
-    bool success = false;
-    
     BleAddress address(ieee_address);
 
+    // Bounded so a stalled GATT teardown can't hang the caller forever.
+    auto result = ble_rcu_bounded_reply_create();
 
     // lambda invoked when the request returns
-    auto replyHandler = [this, &semaphore, &success, address](PendingReply<> *reply)
+    auto replyHandler = [result, address](PendingReply<> *reply)
         {
             if (reply->isError()) {
                 XLOGD_ERROR("cancelUpgrade failed due to <%s>", reply->errorMessage().c_str());
-                success = false;
+                result->success = false;
             } else {
                 XLOGD_INFO("successfully canceled firmware upgrade on remote %s", address.toString().c_str());
-                success = true;
+                result->success = true;
             }
-            sem_post(&semaphore);
+            result->post();
         };
 
 
@@ -1385,11 +1470,7 @@ bool ctrlm_ble_rcu_interface_t::cancelUpgrade(uint64_t ieee_address)
     if (m_controller) {
         const auto device = m_controller->managedDevice(address);
         if (device) {
-
-            sem_init(&semaphore, 0, 0);
-
             device->cancelUpgrade( PendingReply<>(m_isAlive, replyHandler) );
-            
         } else {
             return false;
         }
@@ -1397,11 +1478,14 @@ bool ctrlm_ble_rcu_interface_t::cancelUpgrade(uint64_t ieee_address)
         return false;
     }
 
-    // Wait for the result semaphore to be signaled
-    sem_wait(&semaphore);
-    sem_destroy(&semaphore);
+    // Wait for the result semaphore to be signaled, bounded so a stuck GATT teardown
+    // can't hang the caller forever.
+    if (!ble_rcu_bounded_reply_wait(result, CTRLM_BLE_RCU_ACTION_REPLY_TIMEOUT_SEC)) {
+        XLOGD_ERROR("timed out waiting for cancelUpgrade reply on remote %s", address.toString().c_str());
+        return false;
+    }
 
-    return success;
+    return result->success;
 }
 
 std::vector<uint64_t> ctrlm_ble_rcu_interface_t::getManagedDevices()
@@ -1445,6 +1529,13 @@ std::shared_ptr<ConfigSettings> ctrlm_ble_rcu_interface_t::getConfigSettings() {
 void ctrlm_ble_rcu_interface_t::addNewDeviceKeyMonitorThread(BleAddress address){
     ctrlm_ble_key_queue_device_changed_msg_t msg;
     msg.header.type = CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEVICE_ADDED;
+    msg.address = address;
+    ctrlm_utils_queue_msg_push(m_keyThreadMsgQ, (const char *)&msg, sizeof(msg));
+}
+
+void ctrlm_ble_rcu_interface_t::removeDeviceKeyMonitorThread(BleAddress address){
+    ctrlm_ble_key_queue_device_changed_msg_t msg;
+    msg.header.type = CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEVICE_REMOVED;
     msg.address = address;
     ctrlm_utils_queue_msg_push(m_keyThreadMsgQ, (const char *)&msg, sizeof(msg));
 }
@@ -1584,6 +1675,7 @@ void *KeyMonitorThread(void *data)
     int nfds = -1;
     errno_t safec_rc = -1;
     bool running = true;
+    bool inputDevicesEnabled = true;
     char msg[CTRLM_BLE_KEY_MSG_QUEUE_MSG_SIZE_MAX];
 
     // Unblock the caller that launched this thread
@@ -1595,14 +1687,26 @@ void *KeyMonitorThread(void *data)
         FD_ZERO(&rfds);
         FD_SET(metadata->m_keyThreadMsgQ, &rfds);
         nfds = metadata->m_keyThreadMsgQ;
-        FindRcuInputDevices(metadata, rcuKeypressFds, rfds, nfds);
+        if (inputDevicesEnabled) {
+            FindRcuInputDevices(metadata, rcuKeypressFds, rfds, nfds);
+        }
         nfds++;
 
         int ret = select(nfds, &rfds, NULL, NULL, NULL);
         if (ret < 0) {
             int errsv = errno;
-            XLOGD_DEBUG("select() failed: error = <%d>, <%s>", errsv, strerror(errsv));
-            continue;
+            if (errsv == EINTR) {
+                continue;
+            }
+            XLOGD_ERROR("select() failed: error = <%d>, <%s>", errsv, strerror(errsv));
+            for (auto &rcu : rcuKeypressFds) {
+                if (rcu.second >= 0) {
+                    close(rcu.second);
+                    rcu.second = -1;
+                }
+            }
+            usleep(200000);
+	    continue;
         }
 
         if(FD_ISSET(metadata->m_keyThreadMsgQ, &rfds)) {
@@ -1641,8 +1745,11 @@ void *KeyMonitorThread(void *data)
                         }
                         break;
                     }
+                    case CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_ENTER:
                     case CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_WAKEUP: {
-                        XLOGD_INFO("message type CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_WAKEUP");
+                        XLOGD_INFO("Handling %s", hdr->type == CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_ENTER ? "DEEPSLEEP_ENTER" : "DEEPSLEEP_WAKEUP");
+
+                        inputDevicesEnabled = (hdr->type == CTRLM_BLE_KEY_QUEUE_MSG_TYPE_DEEPSLEEP_WAKEUP);
 
                         for (auto &rcu : rcuKeypressFds) {
                             if (rcu.second >= 0) {
@@ -1681,15 +1788,29 @@ void *KeyMonitorThread(void *data)
         }
 
         // loop the rcu fds to see if any has data to read
-        for (auto const &rcu : rcuKeypressFds) {
+        for (auto &rcu : rcuKeypressFds) {
             if (rcu.second >= 0) {
                 if (FD_ISSET(rcu.second, &rfds)) {
                     safec_rc = memset_s ((void*) &event, sizeof(event), 0, sizeof(event));
                     ERR_CHK(safec_rc);
                     ret = read(rcu.second, (void*)&event, sizeof(event));
-                    if (ret < 0) {
-                        // int errsv = errno;
-                        // XLOGD_ERROR("Error reading event: error = <%d>, <%s>", errsv, strerror(errsv));
+                    if (ret == 0) {
+                        // EOF - the underlying input device node is gone.
+                        XLOGD_WARN("Input device for RCU <%s> hit EOF, closing fd <%d>",
+                                rcu.first.toString().c_str(), rcu.second);
+                        close(rcu.second);
+                        rcu.second = -1;
+                    } else if (ret < 0) {
+                        int errsv = errno;
+                        if (errsv == ENODEV || errsv == EBADF || errsv == EINVAL) {
+                            // Device node was destroyed out from under us leaving 100% CPU spin.
+                            // Close fd and FindRcuInputDevices() reopens the device node if it comes back.
+                            XLOGD_WARN("Input device for RCU <%s> gone: error = <%d>, <%s>, closing fd <%d>",
+                                    rcu.first.toString().c_str(), errsv, strerror(errsv), rcu.second);
+                            close(rcu.second);
+                            rcu.second = -1;
+                        }
+                        // else: transient error (e.g. EAGAIN) - retry on the next wakeup.
                     } else {
                         HandleKeypress(metadata, &event, rcu.first);
                     }

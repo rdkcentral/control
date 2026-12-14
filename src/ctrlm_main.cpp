@@ -44,7 +44,6 @@
 #include "ctrlm_version_build.h"
 #include "ctrlm_hal_rf4ce.h"
 #include "ctrlm_hal_ble.h"
-#include "ctrlm_hal_ip.h"
 #include "ctrlm.h"
 #include "ctrlm_log.h"
 #include "ctrlm_utils.h"
@@ -71,9 +70,6 @@
 #include "rf4ce/ctrlm_rf4ce_network.h"
 #include "ctrlm_device_update.h"
 #include "ctrlm_vendor_network_factory.h"
-#include "dsMgr.h"
-#include "dsRpc.h"
-#include "dsDisplay.h"
 #include <systemd/sd-daemon.h>
 #include <systemd/sd-bus.h>
 #include "xr_voice_sdk.h"
@@ -107,10 +103,11 @@ using namespace std;
 #define CTRLM_RESTART_DELAY_SHORT    "0"
 #define CTRLM_RESTART_UPDATE_TIMEOUT (5000)
 
-#define CTRLM_RF4CE_LEN_IR_REMOTE_USAGE 14
-#define CTRLM_RF4CE_LEN_LAST_KEY_INFO   sizeof(ctrlm_last_key_info)
-#define CTRLM_RF4CE_LEN_SHUTDOWN_TIME   4
-#define CTRLM_RF4CE_LEN_PAIRING_METRICS sizeof(ctrlm_pairing_metrics_t)
+#define CTRLM_RF4CE_LEN_IR_REMOTE_USAGE       14
+#define CTRLM_RF4CE_LEN_LAST_KEY_INFO         sizeof(ctrlm_last_key_info)
+#define CTRLM_RF4CE_LEN_SHUTDOWN_TIME_LEGACY  4
+#define CTRLM_RF4CE_LEN_SHUTDOWN_TIME         sizeof(time_t)
+#define CTRLM_RF4CE_LEN_PAIRING_METRICS       sizeof(ctrlm_pairing_metrics_t)
 
 #define CTRLM_MAIN_QUEUE_REPEAT_DELAY   (5000)
 
@@ -351,12 +348,7 @@ static void     ctrlm_signal_handler(int signal);
 static gboolean ctrlm_unix_signal_terminate(gpointer user_data);
 
 static void     ctrlm_main_iarm_call_status_get_(ctrlm_main_iarm_call_status_t *status);
-static void     ctrlm_main_iarm_call_property_get_(ctrlm_main_iarm_call_property_t *property);
-static void     ctrlm_main_iarm_call_discovery_config_set_(ctrlm_main_iarm_call_discovery_config_t *config);
-static void     ctrlm_main_iarm_call_autobind_config_set_(ctrlm_main_iarm_call_autobind_config_t *config);
-static void     ctrlm_main_iarm_call_precommission_config_set_(ctrlm_main_iarm_call_precommision_config_t *config);
 static void     ctrlm_main_iarm_call_factory_reset_(ctrlm_main_iarm_call_factory_reset_t *reset);
-static void     ctrlm_main_iarm_call_controller_unbind_(ctrlm_main_iarm_call_controller_unbind_t *unbind);
 static void     ctrlm_main_update_export_controller_list(void);
 static void     ctrlm_main_iarm_call_ir_remote_usage_get_(ctrlm_main_iarm_call_ir_remote_usage_t *ir_remote_usage);
 static void     ctrlm_main_iarm_call_pairing_metrics_get_(ctrlm_main_iarm_call_pairing_metrics_t *pairing_metrics);
@@ -991,14 +983,13 @@ gboolean ctrlm_thread_monitor(gpointer user_data) {
    }
    #endif
 
-   if(ctrlm_was_cpu_halted()) {
+   if(ctrlm_was_cpu_halted() && !g_ctrlm.thread_monitor_active) {
       XLOGD_INFO("skipping response check due to power state <%s>",ctrlm_power_state_str(g_ctrlm.power_state));
-      g_ctrlm.thread_monitor_active = false; // Deactivate thread monitoring
    } else if(!g_ctrlm.thread_monitor_active) {
       XLOGD_INFO("activate due to power state <%s>",ctrlm_power_state_str(g_ctrlm.power_state));
       g_ctrlm.thread_monitor_active = true;  // Activate thread monitoring again
    } else {
-      // Check the response from each thread on the previous attempt
+      // Check the response from each thread on the previous attempt, including final iteration before DEEP_SLEEP.
       for(vector<ctrlm_thread_monitor_t>::iterator it = g_ctrlm.monitor_threads.begin(); it != g_ctrlm.monitor_threads.end(); it++) {
          XLOGD_DEBUG("Checking %s", it->name);
 
@@ -1028,6 +1019,12 @@ gboolean ctrlm_thread_monitor(gpointer user_data) {
             ctrlm_quit_main_loop();
             return (FALSE);
          }
+      }
+
+      if(ctrlm_was_cpu_halted()) {
+         // The DEEP_SLEEP transition has now been checked, go quiet until we wake.
+         XLOGD_INFO("power state <%s>: transition checked, deactivating thread monitor",ctrlm_power_state_str(g_ctrlm.power_state));
+         g_ctrlm.thread_monitor_active = false; // Deactivate thread monitoring
       }
    }
 
@@ -2317,18 +2314,19 @@ void ctrlm_main_update_export_controller_list() {
       }
    }
    // CUSTOM FORMATTING CODE
-   if(json_array_size(controller_list) == 0) {
+   size_t controller_count = json_array_size(controller_list);
+   if(controller_count == 0) {
       XLOGD_INFO("No controller information for XCONF, writing empty file");
    }
    std::string output = "";
 
    // Work with string now
    output += "[\n";
-   for(unsigned int i = 0; i < json_array_size(controller_list); i++) {
+   for(size_t i = 0; i < controller_count; i++) {
       char *buf = json_dumps(json_array_get(controller_list, i), JSON_PRESERVE_ORDER | JSON_INDENT(0) | JSON_COMPACT);
       if(buf) {
          output += buf;
-         if(i != json_array_size(controller_list)-1) {
+         if(i + 1 < controller_count) {
             output += ",";
          }
          output += "\n";
@@ -2475,6 +2473,10 @@ gpointer ctrlm_main_thread(gpointer param) {
             }
 
             ctrlm_configuration_complete(hdr->network_id, dqm->controller_id, obj_net->ctrlm_controller_type_get(dqm->controller_id), obj_net->ctrlm_binding_type_get(dqm->controller_id), &status, dqm->result);
+            if(dqm->result != CTRLM_RCU_CONFIGURATION_RESULT_SUCCESS) {
+               obj_net->set_rf_pair_state(CTRLM_RF_PAIR_STATE_FAILED);
+               obj_net->iarm_event_rcu_status();
+            }
             break;
          }
          case CTRLM_MAIN_QUEUE_MSG_TYPE_NETWORK_PROPERTY_SET: {
@@ -2498,76 +2500,10 @@ gpointer ctrlm_main_thread(gpointer param) {
             }
             break;
          }
-         case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_PROPERTY_SET: {
-            ctrlm_main_queue_msg_main_property_t *dqm = (ctrlm_main_queue_msg_main_property_t *) msg;
-            XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_PROPERTY_SET");
-            ctrlm_main_iarm_call_property_set_(dqm->property);
-            if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
-               // Signal the semaphore to indicate that the result is present
-               *dqm->cmd_result = CTRLM_MAIN_STATUS_REQUEST_SUCCESS;
-               sem_post(dqm->semaphore);
-            }
-            break;
-         }
-         case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_PROPERTY_GET: {
-            ctrlm_main_queue_msg_main_property_t *dqm = (ctrlm_main_queue_msg_main_property_t *) msg;
-            XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_PROPERTY_GET");
-            ctrlm_main_iarm_call_property_get_(dqm->property);
-            if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
-               // Signal the semaphore to indicate that the result is present
-               *dqm->cmd_result = CTRLM_MAIN_STATUS_REQUEST_SUCCESS;
-               sem_post(dqm->semaphore);
-            }
-            break;
-         }
-         case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_DISCOVERY_CONFIG_SET: {
-            ctrlm_main_queue_msg_main_discovery_config_t *dqm = (ctrlm_main_queue_msg_main_discovery_config_t *) msg;
-            XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_DISCOVERY_CONFIG_SET");
-            ctrlm_main_iarm_call_discovery_config_set_(dqm->config);
-            if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
-               // Signal the semaphore to indicate that the result is present
-               *dqm->cmd_result = CTRLM_MAIN_STATUS_REQUEST_SUCCESS;
-               sem_post(dqm->semaphore);
-            }
-            break;
-         }
-         case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_AUTOBIND_CONFIG_SET: {
-            ctrlm_main_queue_msg_main_autobind_config_t *dqm = (ctrlm_main_queue_msg_main_autobind_config_t *) msg;
-            XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_AUTOBIND_CONFIG_SET");
-            ctrlm_main_iarm_call_autobind_config_set_(dqm->config);
-            if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
-               // Signal the semaphore to indicate that the result is present
-               *dqm->cmd_result = CTRLM_MAIN_STATUS_REQUEST_SUCCESS;
-               sem_post(dqm->semaphore);
-            }
-            break;
-         }
-         case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_PRECOMMISSION_CONFIG_SET: {
-            ctrlm_main_queue_msg_main_precommision_config_t *dqm = (ctrlm_main_queue_msg_main_precommision_config_t *) msg;
-            XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_PRECOMMISSION_CONFIG_SET");
-            ctrlm_main_iarm_call_precommission_config_set_(dqm->config);
-            if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
-               // Signal the semaphore to indicate that the result is present
-               *dqm->cmd_result = CTRLM_MAIN_STATUS_REQUEST_SUCCESS;
-               sem_post(dqm->semaphore);
-            }
-            break;
-         }
          case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_FACTORY_RESET: {
             ctrlm_main_queue_msg_main_factory_reset_t *dqm = (ctrlm_main_queue_msg_main_factory_reset_t *) msg;
             XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_FACTORY_RESET");
             ctrlm_main_iarm_call_factory_reset_(dqm->reset);
-            if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
-               // Signal the semaphore to indicate that the result is present
-               *dqm->cmd_result = CTRLM_MAIN_STATUS_REQUEST_SUCCESS;
-               sem_post(dqm->semaphore);
-            }
-            break;
-         }
-         case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROLLER_UNBIND: {
-            ctrlm_main_queue_msg_main_controller_unbind_t *dqm = (ctrlm_main_queue_msg_main_controller_unbind_t *) msg;
-            XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROLLER_UNBIND");
-            ctrlm_main_iarm_call_controller_unbind_(dqm->unbind);
             if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
                // Signal the semaphore to indicate that the result is present
                *dqm->cmd_result = CTRLM_MAIN_STATUS_REQUEST_SUCCESS;
@@ -2814,154 +2750,16 @@ gpointer ctrlm_main_thread(gpointer param) {
             bool result = false;
             ctrlm_main_queue_msg_controller_type_get_t *dqm = (ctrlm_main_queue_msg_controller_type_get_t *) msg;
             XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_CONTROLLER_TYPE_GET");
-            if(dqm->controller_type) {
-               *dqm->controller_type = obj_net->ctrlm_controller_type_get(dqm->controller_id);
-               result = (*dqm->controller_type != CTRLM_RCU_CONTROLLER_TYPE_INVALID ? true : false);
+            if(dqm->controller_type != NULL) {
+               *dqm->controller_type = CTRLM_RCU_CONTROLLER_TYPE_INVALID;
+               if(obj_net != NULL) {
+                  *dqm->controller_type = obj_net->ctrlm_controller_type_get(dqm->controller_id);
+                  result = (*dqm->controller_type != CTRLM_RCU_CONTROLLER_TYPE_INVALID);
+               }
             }
             if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
                // Signal the semaphore to indicate that the result is present
                *dqm->cmd_result = (result ? CTRLM_CONTROLLER_STATUS_REQUEST_SUCCESS : CTRLM_CONTROLLER_STATUS_REQUEST_ERROR);
-               sem_post(dqm->semaphore);
-            }
-            break;
-         }
-         case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_SET_VALUES: {
-            ctrlm_main_queue_msg_main_control_service_settings_t *dqm = (ctrlm_main_queue_msg_main_control_service_settings_t *) msg;
-            ctrlm_main_iarm_call_control_service_settings_t *settings = dqm->settings;
-            XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_SET_VALUES");
-
-            if(settings->available & CTRLM_MAIN_CONTROL_SERVICE_SETTINGS_ASB_ENABLED) {
-               if(ctrlm_is_rf4ce_asb_supported()) {
-                  // Write new asb_enabled flag to NVM
-                  ctrlm_db_asb_enabled_write(&settings->asb_enabled, CTRLM_ASB_ENABLED_LEN); 
-                  g_ctrlm.cs_values.asb_enable = settings->asb_enabled;
-                  XLOGD_INFO("ASB Enabled Set Values <%s>", g_ctrlm.cs_values.asb_enable ? "true" : "false");
-               } else {
-                  XLOGD_INFO("ASB Enabled Set Values <false>, ASB Not Supported");
-               }
-            }
-            if(settings->available & CTRLM_MAIN_CONTROL_SERVICE_SETTINGS_OPEN_CHIME_ENABLED) {
-               // Write new open_chime_enabled flag to NVM
-               ctrlm_db_open_chime_enabled_write(&settings->open_chime_enabled, CTRLM_OPEN_CHIME_ENABLED_LEN);
-               g_ctrlm.cs_values.chime_open_enable = settings->open_chime_enabled;
-               XLOGD_INFO("Open Chime Enabled <%s>", settings->open_chime_enabled ? "true" : "false");
-            }
-            if(settings->available & CTRLM_MAIN_CONTROL_SERVICE_SETTINGS_CLOSE_CHIME_ENABLED) {
-               // Write new close_chime_enabled flag to NVM
-               ctrlm_db_close_chime_enabled_write(&settings->close_chime_enabled, CTRLM_CLOSE_CHIME_ENABLED_LEN); 
-               g_ctrlm.cs_values.chime_close_enable = settings->close_chime_enabled;
-               XLOGD_INFO("Close Chime Enabled <%s>", settings->close_chime_enabled ? "true" : "false");
-            }
-            if(settings->available & CTRLM_MAIN_CONTROL_SERVICE_SETTINGS_PRIVACY_CHIME_ENABLED) {
-               // Write new privacy_chime_enabled flag to NVM
-               ctrlm_db_privacy_chime_enabled_write(&settings->privacy_chime_enabled, CTRLM_PRIVACY_CHIME_ENABLED_LEN); 
-               g_ctrlm.cs_values.chime_privacy_enable = settings->privacy_chime_enabled;
-               XLOGD_INFO("Privacy Chime Enabled <%s>", settings->privacy_chime_enabled ? "true" : "false");
-            }
-            if(settings->available & CTRLM_MAIN_CONTROL_SERVICE_SETTINGS_CONVERSATIONAL_MODE) {
-               if(settings->conversational_mode > CTRLM_MAX_CONVERSATIONAL_MODE) {
-                  XLOGD_WARN("Conversational Mode Invalid <%d>.  Ignoring.", settings->conversational_mode);
-               } else {
-                  // Write new conversational mode to NVM
-                  ctrlm_db_conversational_mode_write((guchar *)&settings->conversational_mode, CTRLM_CONVERSATIONAL_MODE_LEN); 
-                  g_ctrlm.cs_values.conversational_mode = settings->conversational_mode;
-                  XLOGD_INFO("Conversational Mode Set <%d>", settings->conversational_mode);
-               }
-            }
-            if(settings->available & CTRLM_MAIN_CONTROL_SERVICE_SETTINGS_SET_CHIME_VOLUME) {
-               if(settings->chime_volume >= CTRLM_CHIME_VOLUME_INVALID) {
-                  XLOGD_WARN("Chime Volume Invalid <%d>.  Ignoring.", settings->chime_volume);
-               } else {
-                  // Write new chime_volume to NVM
-                  ctrlm_db_chime_volume_write((guchar *)&settings->chime_volume, CTRLM_CHIME_VOLUME_LEN); 
-                  g_ctrlm.cs_values.chime_volume = settings->chime_volume;
-                  XLOGD_INFO("Chime Volume Set <%d>", settings->chime_volume);
-               }
-            }
-            if(settings->available & CTRLM_MAIN_CONTROL_SERVICE_SETTINGS_SET_IR_COMMAND_REPEATS) {
-               if((settings->ir_command_repeats < CTRLM_MIN_IR_COMMAND_REPEATS) || (settings->ir_command_repeats > CTRLM_MAX_IR_COMMAND_REPEATS)) {
-                  XLOGD_WARN("IR command repeats Invalid <%d>.  Ignoring.", settings->ir_command_repeats);
-               } else {
-                  // Write new ir_command_repeats to NVM
-                  ctrlm_db_ir_command_repeats_write(&settings->ir_command_repeats, CTRLM_IR_COMMAND_REPEATS_LEN); 
-                  g_ctrlm.cs_values.ir_repeats = settings->ir_command_repeats;
-                  XLOGD_INFO("IR Command Repeats Set <%d>", settings->ir_command_repeats);
-               }
-            }
-
-            // Set these values in the networks
-            for(auto const &itr : g_ctrlm.networks) {
-               itr.second->cs_values_set(&g_ctrlm.cs_values, false);
-            }
-
-            if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
-               // Signal the semaphore to indicate that the result is present
-               *dqm->cmd_result = CTRLM_MAIN_STATUS_REQUEST_SUCCESS;
-               sem_post(dqm->semaphore);
-            }
-            break;
-         }
-         case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_GET_VALUES: {
-            ctrlm_main_queue_msg_main_control_service_settings_t *dqm = (ctrlm_main_queue_msg_main_control_service_settings_t *) msg;
-            ctrlm_main_iarm_call_control_service_settings_t *settings = dqm->settings;
-            XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_GET_VALUES");
-            if(ctrlm_is_rf4ce_asb_supported()) {
-               settings->asb_supported = true;
-            } else {
-               settings->asb_supported = false;
-            }
-
-            settings->asb_enabled                 = g_ctrlm.cs_values.asb_enable;
-            settings->open_chime_enabled          = g_ctrlm.cs_values.chime_open_enable;
-            settings->close_chime_enabled         = g_ctrlm.cs_values.chime_close_enable;
-            settings->privacy_chime_enabled       = g_ctrlm.cs_values.chime_privacy_enable;
-            settings->conversational_mode         = g_ctrlm.cs_values.conversational_mode;
-            settings->chime_volume                = g_ctrlm.cs_values.chime_volume;
-            settings->ir_command_repeats          = g_ctrlm.cs_values.ir_repeats;
-            XLOGD_INFO("ASB Get Values: Supported <%s>  ASB Enabled <%s>  Open Chime Enabled <%s>  Close Chime Enabled <%s>  Privacy Chime Enabled <%s>  Conversational Mode <%u>  Chime Volume <%d>  IR Command Repeats <%d>",
-               settings->asb_supported ? "true" : "false", settings->asb_enabled ? "true" : "false", settings->open_chime_enabled ? "true" : "false",
-               settings->close_chime_enabled ? "true" : "false", settings->privacy_chime_enabled ? "true" : "false", settings->conversational_mode, settings->chime_volume, settings->ir_command_repeats);
-            
-            if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
-               // Signal the semaphore to indicate that the result is present
-               *dqm->cmd_result = CTRLM_MAIN_STATUS_REQUEST_SUCCESS;
-               sem_post(dqm->semaphore);
-            }
-            break;
-         }
-         case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_CAN_FIND_MY_REMOTE: {
-            ctrlm_main_queue_msg_main_control_service_can_find_my_remote_t *dqm = (ctrlm_main_queue_msg_main_control_service_can_find_my_remote_t *) msg;
-            ctrlm_main_iarm_call_control_service_can_find_my_remote_t *can_find_my_remote = dqm->can_find_my_remote;
-            XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_CAN_FIND_MY_REMOTE");
-            obj_net = g_ctrlm.networks[hdr->network_id];
-            can_find_my_remote->is_supported = obj_net->is_fmr_supported();
-            XLOGD_INFO("Can find My Remote: Supported <%s>", can_find_my_remote->is_supported ? "true" : "false");
-            
-            if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
-               // Signal the semaphore to indicate that the result is present
-               *dqm->cmd_result = CTRLM_MAIN_STATUS_REQUEST_SUCCESS;
-               sem_post(dqm->semaphore);
-            }
-            break;
-         }
-         case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_START_PAIRING_MODE: {
-            ctrlm_main_queue_msg_main_control_service_pairing_mode_t *dqm = (ctrlm_main_queue_msg_main_control_service_pairing_mode_t *) msg;
-            XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_START_PAIRING_MODE");
-            ctrlm_main_iarm_call_control_service_start_pairing_mode_(dqm->pairing);
-            if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
-               // Signal the semaphore to indicate that the result is present
-               *dqm->cmd_result = CTRLM_MAIN_STATUS_REQUEST_SUCCESS;
-               sem_post(dqm->semaphore);
-            }
-            break;
-         }
-         case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_END_PAIRING_MODE: {
-            ctrlm_main_queue_msg_main_control_service_pairing_mode_t *dqm = (ctrlm_main_queue_msg_main_control_service_pairing_mode_t *) msg;
-            XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_END_PAIRING_MODE");
-            ctrlm_main_iarm_call_control_service_end_pairing_mode_(dqm->pairing);
-            if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
-               // Signal the semaphore to indicate that the result is present
-               *dqm->cmd_result = CTRLM_MAIN_STATUS_REQUEST_SUCCESS;
                sem_post(dqm->semaphore);
             }
             break;
@@ -2987,23 +2785,6 @@ gpointer ctrlm_main_thread(gpointer param) {
                for(auto const &itr : g_ctrlm.networks) {
                   itr.second->set_timers();
                }
-            }
-            break;
-         }
-         case CTRLM_MAIN_QUEUE_MSG_TYPE_CONTROLLER_REVERSE_CMD: {
-            if(ctrlm_main_successful_init_get()) {
-               ctrlm_main_queue_msg_rcu_reverse_cmd_t *dqm = (ctrlm_main_queue_msg_rcu_reverse_cmd_t *) msg;
-               ctrlm_controller_status_cmd_result_t      cmd_result = CTRLM_CONTROLLER_STATUS_REQUEST_ERROR;
-               XLOGD_DEBUG("message type CTRLM_MAIN_QUEUE_MSG_TYPE_CONTROLLER_REVERSE_CMD");
-               cmd_result = obj_net->req_process_reverse_cmd(dqm);
-               if(dqm->semaphore != NULL && dqm->cmd_result != NULL) {
-                  // Signal the semaphore to indicate that the result is present
-                  *dqm->cmd_result = cmd_result;
-                  sem_post(dqm->semaphore);
-               }
-            } else {
-               // Networks are not ready, push back to the queue, then continue so it's not freed
-               ctrlm_timeout_create(CTRLM_MAIN_QUEUE_REPEAT_DELAY, ctrlm_message_queue_delay, msg);
             }
             break;
          }
@@ -3280,6 +3061,40 @@ void ctrlm_main_iarm_call_status_get_(ctrlm_main_iarm_call_status_t *status) {
    status->stb_device_id[CTRLM_MAIN_DEVICE_ID_MAX_LENGTH - 1] = '\0';
 }
 
+gboolean ctrlm_main_iarm_call_network_status_get(ctrlm_main_iarm_call_network_status_t *status) {
+   if(status == NULL) {
+      XLOGD_ERROR("NULL parameter");
+      return(false);
+   }
+   XLOGD_INFO("");
+
+   // Signal completion of the operation
+   sem_t semaphore;
+   ctrlm_main_status_cmd_result_t cmd_result = CTRLM_MAIN_STATUS_REQUEST_PENDING;
+
+   // Allocate a message and send it to Control Manager's queue
+   ctrlm_main_queue_msg_main_network_status_t msg = {0};
+
+   sem_init(&semaphore, 0, 0);
+
+   msg.status            = status;
+   msg.status->result    = CTRLM_IARM_CALL_RESULT_ERROR;
+   msg.semaphore         = &semaphore;
+   msg.cmd_result        = &cmd_result;
+
+   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_t::req_process_network_status, &msg, sizeof(msg), NULL, status->network_id);
+
+   // Wait for the result semaphore to be signaled
+   XLOGD_DEBUG("Waiting for main thread to process NETWORK_STATUS_GET request");
+   sem_wait(&semaphore);
+   sem_destroy(&semaphore);
+
+   if(cmd_result == CTRLM_MAIN_STATUS_REQUEST_SUCCESS) {
+      return(true);
+   }
+   return(false);
+}
+
 gboolean ctrlm_main_iarm_call_ir_remote_usage_get(ctrlm_main_iarm_call_ir_remote_usage_t *ir_remote_usage) {
    if(ir_remote_usage == NULL) {
       XLOGD_ERROR("NULL parameter");
@@ -3467,608 +3282,17 @@ void ctrlm_main_iarm_call_last_key_info_get_(ctrlm_main_iarm_call_last_key_info_
    }
 }
 
-gboolean ctrlm_main_iarm_call_network_status_get(ctrlm_main_iarm_call_network_status_t *status) {
-   if(status == NULL) {
-      XLOGD_ERROR("NULL parameter");
-      return(false);
-   }
-   XLOGD_INFO("");
+bool ctrlm_main_active_period_screenbind_timeout_set_(uint32_t timeout) {
 
-   // Signal completion of the operation
-   sem_t semaphore;
-   ctrlm_main_status_cmd_result_t cmd_result = CTRLM_MAIN_STATUS_REQUEST_PENDING;
-
-   // Allocate a message and send it to Control Manager's queue
-   ctrlm_main_queue_msg_main_network_status_t msg = {0};
-
-   sem_init(&semaphore, 0, 0);
-
-   msg.status            = status;
-   msg.status->result    = CTRLM_IARM_CALL_RESULT_ERROR;
-   msg.semaphore         = &semaphore;
-   msg.cmd_result        = &cmd_result;
-
-   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_t::req_process_network_status, &msg, sizeof(msg), NULL, status->network_id);
-
-   // Wait for the result semaphore to be signaled
-   XLOGD_DEBUG("Waiting for main thread to process NETWORK_STATUS_GET request");
-   sem_wait(&semaphore);
-   sem_destroy(&semaphore);
-
-   if(cmd_result == CTRLM_MAIN_STATUS_REQUEST_SUCCESS) {
-      return(true);
-   }
-   return(false);
-}
-
-gboolean ctrlm_main_iarm_call_property_set(ctrlm_main_iarm_call_property_t *property) {
-   if(property == NULL) {
-      XLOGD_ERROR("NULL parameter");
-      return(false);
-   }
-   XLOGD_INFO("");
-
-   // Signal completion of the operation
-   sem_t semaphore;
-   ctrlm_main_status_cmd_result_t cmd_result = CTRLM_MAIN_STATUS_REQUEST_PENDING;
-
-   // Allocate a message and send it to Control Manager's queue
-   ctrlm_main_queue_msg_main_property_t *msg = (ctrlm_main_queue_msg_main_property_t *)g_malloc(sizeof(ctrlm_main_queue_msg_main_property_t));
-
-   if(NULL == msg) {
-      XLOGD_FATAL("Out of memory");
-      g_assert(0);
+   if(timeout < CTRLM_PROPERTY_ACTIVE_PERIOD_SCREENBIND_VALUE_MIN || timeout > CTRLM_PROPERTY_ACTIVE_PERIOD_SCREENBIND_VALUE_MAX) {
+      XLOGD_ERROR("ACTIVE PERIOD SCREENBIND - Out of range %lu", timeout);
       return(false);
    }
 
-   sem_init(&semaphore, 0, 0);
-
-   msg->header.type       = CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_PROPERTY_SET;
-   msg->header.network_id = CTRLM_MAIN_NETWORK_ID_ALL;
-   msg->property          = property;
-   msg->semaphore         = &semaphore;
-   msg->cmd_result        = &cmd_result;
-
-   ctrlm_main_queue_msg_push(msg);
-
-   // Wait for the result semaphore to be signaled
-   XLOGD_DEBUG("Waiting for main thread to process PROPERTY_SET request");
-   sem_wait(&semaphore);
-   sem_destroy(&semaphore);
-
-   if(cmd_result == CTRLM_MAIN_STATUS_REQUEST_SUCCESS) {
-      return(true);
-   }
-   return(false);
-}
-
-void ctrlm_main_iarm_call_property_set_(ctrlm_main_iarm_call_property_t *property) {
-   if(property->network_id != CTRLM_MAIN_NETWORK_ID_ALL && !ctrlm_network_id_is_valid(property->network_id)) {
-      property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-      XLOGD_ERROR("network id - Out of range %u", property->network_id);
-      return;
-   }
-
-   switch(property->name) {
-      case CTRLM_PROPERTY_BINDING_BUTTON_ACTIVE: {
-         if(property->value == 0) {
-            property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-            ctrlm_timeout_destroy(&g_ctrlm.binding_button_timeout_tag);
-            // If this was a change, fire the IARM event
-            if (g_ctrlm.binding_button) {
-               ctrlm_main_iarm_event_binding_button(false);
-            }
-            g_ctrlm.binding_button = false;
-            XLOGD_INFO("BINDING BUTTON <INACTIVE>");
-         } else if(property->value == 1) {
-            property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-            ctrlm_timeout_destroy(&g_ctrlm.binding_button_timeout_tag);
-            // If this was a change, fire the IARM event
-            if (!g_ctrlm.binding_button) {
-               ctrlm_main_iarm_event_binding_button(true);
-            }
-            g_ctrlm.binding_button = true;
-            // If screenbind is enabled, disable it
-            if(g_ctrlm.binding_screen_active == true) {
-               g_ctrlm.binding_screen_active = false;
-               XLOGD_INFO("BINDING SCREEN <INACTIVE> -- Due to entering button button mode");
-            }
-            // Set a timer to stop binding button mode
-            g_ctrlm.binding_button_timeout_tag = ctrlm_timeout_create(g_ctrlm.binding_button_timeout_val, ctrlm_timeout_binding_button, NULL);
-            XLOGD_INFO("BINDING BUTTON <ACTIVE>");
-         } else {
-            property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-            XLOGD_ERROR("BINDING BUTTON ACTIVE - Invalid parameter 0x%08lX", property->value);
-         }
-         break;
-      }
-      case CTRLM_PROPERTY_BINDING_SCREEN_ACTIVE: {
-         if(property->value == 0) {
-            property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-            ctrlm_timeout_destroy(&g_ctrlm.screen_bind_timeout_tag);
-            g_ctrlm.binding_screen_active = false;
-            XLOGD_INFO("SCREEN BIND STATE <INACTIVE>");
-         } else if(property->value == 1) {
-            property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-            ctrlm_timeout_destroy(&g_ctrlm.screen_bind_timeout_tag);
-            g_ctrlm.binding_screen_active = true;
-            // If binding button is enabled, disable it
-            if(g_ctrlm.binding_button == true) {
-               g_ctrlm.binding_button = false;
-               XLOGD_INFO("BINDING SCREEN <INACTIVE> -- Due to entering button button mode");
-            }
-            // Set a timer to stop screen bind mode
-            g_ctrlm.screen_bind_timeout_tag = ctrlm_timeout_create(g_ctrlm.screen_bind_timeout_val, ctrlm_timeout_screen_bind, NULL);
-            XLOGD_INFO("SCREEN BIND STATE <ACTIVE>");
-         } else {
-            property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-            XLOGD_ERROR("SCREEN BIND STATE - Invalid parameter 0x%08lX", property->value);
-         }
-         break;
-      }
-      case CTRLM_PROPERTY_BINDING_LINE_OF_SIGHT_ACTIVE: {
-         property->result = CTRLM_IARM_CALL_RESULT_ERROR_READ_ONLY;
-         XLOGD_ERROR("BINDING LINE OF SIGHT ACTIVE - Read only");
-         break;
-      }
-      case CTRLM_PROPERTY_AUTOBIND_LINE_OF_SIGHT_ACTIVE:{
-         property->result = CTRLM_IARM_CALL_RESULT_ERROR_READ_ONLY;
-         XLOGD_ERROR("AUTOBIND LINE OF SIGHT ACTIVE - Read only");
-         break;
-      }
-      case CTRLM_PROPERTY_ACTIVE_PERIOD_BUTTON: {
-         if(property->value < CTRLM_PROPERTY_ACTIVE_PERIOD_BUTTON_VALUE_MIN || property->value > CTRLM_PROPERTY_ACTIVE_PERIOD_BUTTON_VALUE_MAX) {
-            property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-            XLOGD_ERROR("ACTIVE PERIOD BUTTON - Out of range %lu", property->value);
-         } else {
-            g_ctrlm.binding_button_timeout_val = property->value;
-            property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-            XLOGD_INFO("ACTIVE PERIOD BUTTON %lu ms", property->value);
-         }
-         break;
-      }
-      case CTRLM_PROPERTY_ACTIVE_PERIOD_SCREENBIND: {
-         if(property->value < CTRLM_PROPERTY_ACTIVE_PERIOD_SCREENBIND_VALUE_MIN || property->value > CTRLM_PROPERTY_ACTIVE_PERIOD_SCREENBIND_VALUE_MAX) {
-            property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-            XLOGD_ERROR("ACTIVE PERIOD SCREENBIND - Out of range %lu", property->value);
-         } else {
-            g_ctrlm.screen_bind_timeout_val = property->value;
-            property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-            XLOGD_INFO("ACTIVE PERIOD SCREENBIND %lu ms", property->value);
-         }
-         break;
-      }
-      case CTRLM_PROPERTY_ACTIVE_PERIOD_ONE_TOUCH_AUTOBIND: {
-         if(property->value < CTRLM_PROPERTY_ACTIVE_PERIOD_ONE_TOUCH_AUTOBIND_VALUE_MIN || property->value > CTRLM_PROPERTY_ACTIVE_PERIOD_ONE_TOUCH_AUTOBIND_VALUE_MAX) {
-            property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-            XLOGD_TELEMETRY("ACTIVE PERIOD ONE-TOUCH AUTOBIND - Out of range %lu", property->value);
-         } else {
-            g_ctrlm.one_touch_autobind_timeout_val = property->value;
-            property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-            XLOGD_INFO("ACTIVE PERIOD ONE-TOUCH AUTOBIND %lu ms", property->value);
-         }
-         break;
-      }
-      case CTRLM_PROPERTY_ACTIVE_PERIOD_LINE_OF_SIGHT: {
-         if(property->value < CTRLM_PROPERTY_ACTIVE_PERIOD_LINE_OF_SIGHT_VALUE_MIN || property->value > CTRLM_PROPERTY_ACTIVE_PERIOD_LINE_OF_SIGHT_VALUE_MAX) {
-            property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-            XLOGD_ERROR("ACTIVE PERIOD LINE OF SIGHT - Out of range %lu", property->value);
-         } else {
-            g_ctrlm.line_of_sight_timeout_val = property->value;
-            property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-            XLOGD_INFO("ACTIVE PERIOD LINE OF SIGHT %lu ms", property->value);
-         }
-         break;
-      }
-      case CTRLM_PROPERTY_VALIDATION_TIMEOUT_INITIAL: {
-         if(property->value < CTRLM_PROPERTY_VALIDATION_TIMEOUT_MIN || property->value > CTRLM_PROPERTY_VALIDATION_TIMEOUT_MAX) {
-            property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-            XLOGD_ERROR("VALIDATION TIMEOUT INITIAL - Out of range %lu", property->value);
-         } else {
-            ctrlm_validation_timeout_initial_set(property->value);
-            property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-            XLOGD_INFO("VALIDATION TIMEOUT INITIAL %lu ms", property->value);
-         }
-         break;
-      }
-      case CTRLM_PROPERTY_VALIDATION_TIMEOUT_DURING: {
-         if(property->value < CTRLM_PROPERTY_VALIDATION_TIMEOUT_MIN || property->value > CTRLM_PROPERTY_VALIDATION_TIMEOUT_MAX) {
-            property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-            XLOGD_ERROR("VALIDATION TIMEOUT DURING - Out of range %lu", property->value);
-         } else {
-            ctrlm_validation_timeout_subsequent_set(property->value);
-            property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-            XLOGD_INFO("VALIDATION TIMEOUT DURING %lu ms", property->value);
-         }
-         break;
-      }
-      case CTRLM_PROPERTY_VALIDATION_MAX_ATTEMPTS: {
-         if(property->value > CTRLM_PROPERTY_VALIDATION_MAX_ATTEMPTS_MAX) {
-            property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-            XLOGD_ERROR("VALIDATION MAX ATTEMPTS - Out of range %lu", property->value);
-         } else {
-            ctrlm_validation_max_attempts_set(property->value);
-            property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-            XLOGD_INFO("VALIDATION MAX ATTEMPTS %lu times", property->value);
-         }
-         break;
-      }
-      case CTRLM_PROPERTY_CONFIGURATION_TIMEOUT: {
-         if(property->value < CTRLM_PROPERTY_CONFIGURATION_TIMEOUT_MIN || property->value > CTRLM_PROPERTY_CONFIGURATION_TIMEOUT_MAX) {
-            property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-            XLOGD_ERROR("CONFIGURATION TIMEOUT - Out of range %lu", property->value);
-         } else {
-            ctrlm_validation_timeout_configuration_set(property->value);
-            property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-            XLOGD_INFO("CONFIGURATION TIMEOUT %lu ms", property->value);
-         }
-         break;
-      }
-      case CTRLM_PROPERTY_AUTO_ACK: {
-         if(ctrlm_is_production_build()) {
-            XLOGD_ERROR("AUTO ACK - unable to set in prod build");
-         } else {
-            g_ctrlm.auto_ack = property->value ? true : false;
-
-            if(g_ctrlm.rf4ce_enabled) {
-               #if CTRLM_HAL_RF4CE_API_VERSION >= 16
-               for(auto const &itr : g_ctrlm.networks) {
-                  if(itr.second->type_get() == CTRLM_NETWORK_TYPE_RF4CE) {
-                     itr.second->property_set(CTRLM_HAL_NETWORK_PROPERTY_AUTO_ACK, &g_ctrlm.auto_ack);
-                  }
-               }
-               #endif
-            }
-
-            property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-            XLOGD_INFO("AUTO ACK <%s>", property->value ? "enabled" : "disabled");
-         }
-         break;
-      }
-      default: {
-         XLOGD_ERROR("Invalid Property %d", property->name);
-         property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-      }
-   }
-}
-
-gboolean ctrlm_main_iarm_call_property_get(ctrlm_main_iarm_call_property_t *property) {
-   if(property == NULL) {
-      XLOGD_ERROR("NULL parameter");
-      return(false);
-   }
-   XLOGD_INFO("");
-
-   // Signal completion of the operation
-   sem_t semaphore;
-   ctrlm_main_status_cmd_result_t cmd_result = CTRLM_MAIN_STATUS_REQUEST_PENDING;
-
-   // Allocate a message and send it to Control Manager's queue
-   ctrlm_main_queue_msg_main_property_t *msg = (ctrlm_main_queue_msg_main_property_t *)g_malloc(sizeof(ctrlm_main_queue_msg_main_property_t));
-
-   if(NULL == msg) {
-      XLOGD_FATAL("Out of memory");
-      g_assert(0);
-      return(false);
-   }
-
-   sem_init(&semaphore, 0, 0);
-
-   msg->header.type       = CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_PROPERTY_GET;
-   msg->header.network_id = CTRLM_MAIN_NETWORK_ID_ALL;
-   msg->property          = property;
-   msg->semaphore         = &semaphore;
-   msg->cmd_result        = &cmd_result;
-
-   ctrlm_main_queue_msg_push(msg);
-
-
-   // Wait for the result semaphore to be signaled
-   XLOGD_DEBUG("Waiting for main thread to process PROPERTY_GET request");
-   sem_wait(&semaphore);
-   sem_destroy(&semaphore);
-
-   if(cmd_result == CTRLM_MAIN_STATUS_REQUEST_SUCCESS) {
-      return(true);
-   }
-   return(false);
-}
-
-void ctrlm_main_iarm_call_property_get_(ctrlm_main_iarm_call_property_t *property) {
-   if(property->network_id != CTRLM_MAIN_NETWORK_ID_ALL && !ctrlm_network_id_is_valid(property->network_id)) {
-      property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-      XLOGD_ERROR("network id - Out of range %u", property->network_id);
-      return;
-   }
-
-   switch(property->name) {
-      case CTRLM_PROPERTY_BINDING_BUTTON_ACTIVE: {
-         property->value  = g_ctrlm.binding_button;
-         property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         XLOGD_INFO("BINDING BUTTON <%s>", g_ctrlm.binding_button ? "ACTIVE" : "INACTIVE");
-         break;
-      }
-      case CTRLM_PROPERTY_BINDING_SCREEN_ACTIVE: {
-         property->value  = g_ctrlm.binding_screen_active;
-         property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         XLOGD_INFO("BINDING SCREEN <%s>", g_ctrlm.binding_screen_active ? "ACTIVE" : "INACTIVE");
-         break;
-      }
-      case CTRLM_PROPERTY_BINDING_LINE_OF_SIGHT_ACTIVE: {
-         property->value  = g_ctrlm.line_of_sight;
-         property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         XLOGD_INFO("BINDING LINE OF SIGHT <%s>", g_ctrlm.line_of_sight ? "ACTIVE" : "INACTIVE");
-         break;
-      }
-      case CTRLM_PROPERTY_AUTOBIND_LINE_OF_SIGHT_ACTIVE: {
-         property->value  = g_ctrlm.autobind;
-         property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         XLOGD_INFO("AUTOBIND LINE OF SIGHT <%s>", g_ctrlm.autobind ? "ACTIVE" : "INACTIVE");
-         break;
-      }
-      case CTRLM_PROPERTY_ACTIVE_PERIOD_BUTTON: {
-         property->value  = g_ctrlm.binding_button_timeout_val;
-         property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         XLOGD_INFO("ACTIVE PERIOD BUTTON %lu ms", property->value);
-         break;
-      }
-      case CTRLM_PROPERTY_ACTIVE_PERIOD_SCREENBIND: {
-         property->value  = g_ctrlm.screen_bind_timeout_val;
-         property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         XLOGD_INFO("ACTIVE PERIOD SCREENBIND %lu ms", property->value);
-         break;
-      }
-      case CTRLM_PROPERTY_ACTIVE_PERIOD_ONE_TOUCH_AUTOBIND: {
-         property->value  = g_ctrlm.one_touch_autobind_timeout_val;
-         property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         XLOGD_INFO("ACTIVE PERIOD ONE-TOUCH AUTOBIND %lu ms", property->value);
-         break;
-      }
-      case CTRLM_PROPERTY_ACTIVE_PERIOD_LINE_OF_SIGHT: {
-         property->value  = g_ctrlm.line_of_sight_timeout_val;
-         property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         XLOGD_INFO("ACTIVE PERIOD LINE OF SIGHT %lu ms", property->value);
-         break;
-      }
-      case CTRLM_PROPERTY_VALIDATION_TIMEOUT_INITIAL: {
-         property->value  = ctrlm_validation_timeout_initial_get();
-         property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         XLOGD_INFO("VALIDATION TIMEOUT INITIAL %lu ms", property->value);
-         break;
-      }
-      case CTRLM_PROPERTY_VALIDATION_TIMEOUT_DURING: {
-         property->value  = ctrlm_validation_timeout_subsequent_get();
-         property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         XLOGD_INFO("VALIDATION TIMEOUT DURING %lu ms", property->value);
-         break;
-      }
-      case CTRLM_PROPERTY_VALIDATION_MAX_ATTEMPTS: {
-         property->value  = ctrlm_validation_max_attempts_get();
-         property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         XLOGD_INFO("VALIDATION MAX ATTEMPTS %lu times", property->value);
-         break;
-      }
-      case CTRLM_PROPERTY_CONFIGURATION_TIMEOUT: {
-         property->value  = ctrlm_validation_timeout_configuration_get();
-         property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         XLOGD_INFO("CONFIGURATION TIMEOUT %lu ms", property->value);
-         break;
-      }
-      case CTRLM_PROPERTY_AUTO_ACK: {
-         property->value  = g_ctrlm.auto_ack;
-         property->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         XLOGD_INFO("AUTO ACK <%s>", property->value ? "enabled" : "disabled");
-         break;
-      }
-      default: {
-         XLOGD_ERROR("Invalid Property %d", property->name);
-         property->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-      }
-   }
-}
-
-
-gboolean ctrlm_main_iarm_call_discovery_config_set(ctrlm_main_iarm_call_discovery_config_t *config) {
-   if(config == NULL) {
-      XLOGD_ERROR("NULL parameter");
-      return(false);
-   }
-   XLOGD_INFO("");
-
-   // Signal completion of the operation
-   sem_t semaphore;
-   ctrlm_main_status_cmd_result_t cmd_result = CTRLM_MAIN_STATUS_REQUEST_PENDING;
-
-   // Allocate a message and send it to Control Manager's queue
-   ctrlm_main_queue_msg_main_discovery_config_t *msg = (ctrlm_main_queue_msg_main_discovery_config_t *)g_malloc(sizeof(ctrlm_main_queue_msg_main_discovery_config_t));
-
-   if(NULL == msg) {
-      XLOGD_FATAL("Out of memory");
-      g_assert(0);
-      return(false);
-   }
-
-   sem_init(&semaphore, 0, 0);
-
-   msg->header.type       = CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_DISCOVERY_CONFIG_SET;
-   msg->header.network_id = CTRLM_MAIN_NETWORK_ID_ALL;
-   msg->config            = config;
-   msg->semaphore         = &semaphore;
-   msg->cmd_result        = &cmd_result;
-
-   ctrlm_main_queue_msg_push(msg);
-
-   // Wait for the result semaphore to be signaled
-   XLOGD_DEBUG("Waiting for main thread to process DISCOVERY_CONFIG_SET request");
-   sem_wait(&semaphore);
-   sem_destroy(&semaphore);
-
-   if(cmd_result == CTRLM_MAIN_STATUS_REQUEST_SUCCESS) {
-      return(true);
-   }
-   return(false);
-}
-
-void ctrlm_main_iarm_call_discovery_config_set_(ctrlm_main_iarm_call_discovery_config_t *config) {
-   if(config->network_id != CTRLM_MAIN_NETWORK_ID_ALL && !ctrlm_network_id_is_valid(config->network_id)) {
-      config->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-      XLOGD_ERROR("network id - Out of range %u", config->network_id);
-      return;
-   }
-   config->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-   ctrlm_controller_discovery_config_t discovery_config;
-   discovery_config.enabled               = config->enable ? true : false;
-   discovery_config.require_line_of_sight = config->require_line_of_sight ? true : false;
-
-   for(auto const &itr : g_ctrlm.networks) {
-      if(config->network_id == itr.first || config->network_id == CTRLM_MAIN_NETWORK_ID_ALL) {
-         itr.second->discovery_config_set(discovery_config);
-         config->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-      }
-   }
-}
-
-gboolean ctrlm_main_iarm_call_autobind_config_set(ctrlm_main_iarm_call_autobind_config_t *config) {
-   if(config == NULL) {
-      XLOGD_ERROR("NULL parameter");
-      return(false);
-   }
-   XLOGD_INFO("");
-
-   // Signal completion of the operation
-   sem_t semaphore;
-   ctrlm_main_status_cmd_result_t cmd_result = CTRLM_MAIN_STATUS_REQUEST_PENDING;
-
-   // Allocate a message and send it to Control Manager's queue
-   ctrlm_main_queue_msg_main_autobind_config_t *msg = (ctrlm_main_queue_msg_main_autobind_config_t *)g_malloc(sizeof(ctrlm_main_queue_msg_main_autobind_config_t));
-
-   if(NULL == msg) {
-      XLOGD_FATAL("Out of memory");
-      g_assert(0);
-      return(false);
-   }
-
-   sem_init(&semaphore, 0, 0);
-
-   msg->header.type       = CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_AUTOBIND_CONFIG_SET;
-   msg->header.network_id = CTRLM_MAIN_NETWORK_ID_ALL;
-   msg->config            = config;
-   msg->semaphore         = &semaphore;
-   msg->cmd_result        = &cmd_result;
-
-   ctrlm_main_queue_msg_push(msg);
-
-   // Wait for the result semaphore to be signaled
-   XLOGD_DEBUG("Waiting for main thread to process AUTOBIND_CONFIG_SET request");
-   sem_wait(&semaphore);
-   sem_destroy(&semaphore);
-
-   if(cmd_result == CTRLM_MAIN_STATUS_REQUEST_SUCCESS) {
-      return(true);
-   }
-   return(false);
-}
-
-void ctrlm_main_iarm_call_autobind_config_set_(ctrlm_main_iarm_call_autobind_config_t *config) {
-   if(config->network_id != CTRLM_MAIN_NETWORK_ID_ALL && !ctrlm_network_id_is_valid(config->network_id)) {
-      config->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-      XLOGD_ERROR("network id - Out of range %u", config->network_id);
-      return;
-   }
-
-   ctrlm_timeout_destroy(&g_ctrlm.one_touch_autobind_timeout_tag);
-
-   if(config->threshold_pass < CTRLM_AUTOBIND_THRESHOLD_MIN || config->threshold_pass > CTRLM_AUTOBIND_THRESHOLD_MAX) {
-      config->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-      XLOGD_ERROR("threshold pass - Out of range %u", config->threshold_pass);
-   } else if(config->threshold_fail < CTRLM_AUTOBIND_THRESHOLD_MIN || config->threshold_fail > CTRLM_AUTOBIND_THRESHOLD_MAX) {
-      config->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-      XLOGD_ERROR("threshold fail - Out of range %u", config->threshold_fail);
-   } else {
-      // If screenbind is enabled, disable it
-      if(g_ctrlm.binding_screen_active == true) {
-         g_ctrlm.binding_screen_active = false;
-         XLOGD_INFO("BINDING SCREEN <INACTIVE> -- Due to autobind config being set");
-      }
-
-      config->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-
-      ctrlm_controller_bind_config_t bind_config;
-      bind_config.mode = CTRLM_PAIRING_MODE_ONE_TOUCH_AUTO_BIND;
-      bind_config.data.autobind.enable         = (config->enable ? true : false);
-      bind_config.data.autobind.pass_threshold = config->threshold_pass;
-      bind_config.data.autobind.fail_threshold = config->threshold_fail;
-
-      for(auto const &itr : g_ctrlm.networks) {
-         if(config->network_id == itr.first || config->network_id == CTRLM_MAIN_NETWORK_ID_ALL) {
-            itr.second->binding_config_set(bind_config);
-            config->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-         }
-      }
-      // Set a timer to stop one touch autobind mode
-      g_ctrlm.one_touch_autobind_timeout_tag = ctrlm_timeout_create(g_ctrlm.one_touch_autobind_timeout_val, ctrlm_timeout_one_touch_autobind, NULL);
-   }
-}
-
-gboolean ctrlm_main_iarm_call_precommission_config_set(ctrlm_main_iarm_call_precommision_config_t *config) {
-   if(config == NULL) {
-      XLOGD_ERROR("NULL parameter");
-      return(false);
-   }
-   XLOGD_INFO("");
-
-   // Signal completion of the operation
-   sem_t semaphore;
-   ctrlm_main_status_cmd_result_t cmd_result = CTRLM_MAIN_STATUS_REQUEST_PENDING;
-
-   // Allocate a message and send it to Control Manager's queue
-   ctrlm_main_queue_msg_main_precommision_config_t *msg = (ctrlm_main_queue_msg_main_precommision_config_t *)g_malloc(sizeof(ctrlm_main_queue_msg_main_precommision_config_t));
-
-   if(NULL == msg) {
-      XLOGD_FATAL("Out of memory");
-      g_assert(0);
-      return(false);
-   }
-
-   sem_init(&semaphore, 0, 0);
-
-   msg->header.type       = CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_PRECOMMISSION_CONFIG_SET;
-   msg->header.network_id = CTRLM_MAIN_NETWORK_ID_ALL;
-   msg->config            = config;
-   msg->semaphore         = &semaphore;
-   msg->cmd_result        = &cmd_result;
-
-   ctrlm_main_queue_msg_push(msg);
-
-   // Wait for the result semaphore to be signaled
-   XLOGD_DEBUG("Waiting for main thread to process PRECOMISSION_CONFIG_SET request");
-   sem_wait(&semaphore);
-   sem_destroy(&semaphore);
-
-   if(cmd_result == CTRLM_MAIN_STATUS_REQUEST_SUCCESS) {
-      return(true);
-   }
-   return(false);
-}
-
-void ctrlm_main_iarm_call_precommission_config_set_(ctrlm_main_iarm_call_precommision_config_t *config) {
-   if(config->network_id != CTRLM_MAIN_NETWORK_ID_ALL && !ctrlm_network_id_is_valid(config->network_id)) {
-      config->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-      XLOGD_ERROR("network id - Out of range %u", config->network_id);
-      return;
-   }
-   if(config->controller_qty > CTRLM_MAIN_MAX_BOUND_CONTROLLERS) {
-      config->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-      XLOGD_ERROR("controller qty - Out of range %lu", config->controller_qty);
-      return;
-   }
-   unsigned long index;
-
-   for(index = 0; index < config->controller_qty; index++) {
-      g_ctrlm.precomission_table[config->controllers[index]] = true;
-      XLOGD_INFO("Adding 0x%016llX", config->controllers[index]);
-   }
-   config->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
+   g_ctrlm.screen_bind_timeout_val = timeout;
+   XLOGD_INFO("ACTIVE PERIOD SCREENBIND %lu ms", timeout);
+   
+   return(true);
 }
 
 gboolean ctrlm_main_iarm_call_factory_reset(ctrlm_main_iarm_call_factory_reset_t *reset) {
@@ -4128,88 +3352,6 @@ void ctrlm_main_iarm_call_factory_reset_(ctrlm_main_iarm_call_factory_reset_t *r
    ctrlm_recovery_factory_reset();
 
    reset->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-}
-
-gboolean ctrlm_main_iarm_call_controller_unbind(ctrlm_main_iarm_call_controller_unbind_t *unbind) {
-   if(unbind == NULL) {
-      XLOGD_ERROR("NULL parameter");
-      return(false);
-   }
-   XLOGD_INFO("");
-
-   // Signal completion of the operation
-   sem_t semaphore;
-   ctrlm_main_status_cmd_result_t cmd_result = CTRLM_MAIN_STATUS_REQUEST_PENDING;
-
-   // Allocate a message and send it to Control Manager's queue
-   ctrlm_main_queue_msg_main_controller_unbind_t *msg = (ctrlm_main_queue_msg_main_controller_unbind_t *)g_malloc(sizeof(ctrlm_main_queue_msg_main_controller_unbind_t));
-
-   if(NULL == msg) {
-      XLOGD_FATAL("Out of memory");
-      g_assert(0);
-      return(false);
-   }
-
-  sem_init(&semaphore, 0, 0);
-
-   msg->header.type       = CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROLLER_UNBIND;
-   msg->header.network_id = CTRLM_MAIN_NETWORK_ID_ALL;
-   msg->unbind            = unbind;
-   msg->semaphore         = &semaphore;
-   msg->cmd_result        = &cmd_result;
-
-   ctrlm_main_queue_msg_push(msg);
-
-   // Wait for the result semaphore to be signaled
-   XLOGD_DEBUG("Waiting for main thread to process CONTROLLER_UNBIND request");
-   sem_wait(&semaphore);
-   sem_destroy(&semaphore);
-
-   if(cmd_result == CTRLM_MAIN_STATUS_REQUEST_SUCCESS) {
-      return(true);
-   }
-   return(false);
-}
-
-void ctrlm_main_iarm_call_controller_unbind_(ctrlm_main_iarm_call_controller_unbind_t *unbind) {
-   if(!ctrlm_network_id_is_valid(unbind->network_id)) {
-      unbind->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
-      XLOGD_ERROR("network id - Out of range %u", unbind->network_id);
-      return;
-   }
-
-   ctrlm_obj_network_t *obj_net = g_ctrlm.networks[unbind->network_id];
-
-   obj_net->controller_unbind(unbind->controller_id, CTRLM_UNBIND_REASON_TARGET_USER);
-   unbind->result = CTRLM_IARM_CALL_RESULT_SUCCESS;
-}
-
-gboolean ctrlm_main_iarm_call_chip_status_get(ctrlm_main_iarm_call_chip_status_t *status) {
-   if(status == NULL) {
-      XLOGD_ERROR("NULL parameter");
-      return(false);
-   }
-   XLOGD_INFO("");
-
-   // Signal completion of the operation
-   sem_t semaphore;
-
-   // Allocate a message and send it to Control Manager's queue
-   ctrlm_main_queue_msg_main_chip_status_t msg = {0};
-
-   sem_init(&semaphore, 0, 0);
-
-   msg.status            = status;
-   msg.status->result    = CTRLM_IARM_CALL_RESULT_ERROR;
-   msg.semaphore         = &semaphore;
-
-   ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_t::req_process_chip_status, &msg, sizeof(msg), NULL, status->network_id);
-
-   // Wait for the result semaphore to be signaled
-   sem_wait(&semaphore);
-   sem_destroy(&semaphore);
-
-   return(true);
 }
 
 gboolean ctrlm_timeout_line_of_sight(gpointer user_data) {
@@ -4781,211 +3923,6 @@ void ctrlm_update_last_key_info(int controller_id, ctrlm_key_source_t source_typ
    }
 }
 
-gboolean ctrlm_main_iarm_call_control_service_set_values(ctrlm_main_iarm_call_control_service_settings_t *settings) {
-   if(settings == NULL) {
-      XLOGD_ERROR("NULL parameter");
-      return(false);
-   }
-   XLOGD_INFO("");
-
-   // Signal completion of the operation
-   sem_t semaphore;
-   ctrlm_main_status_cmd_result_t cmd_result = CTRLM_MAIN_STATUS_REQUEST_PENDING;
-
-   // Allocate a message and send it to Control Manager's queue
-   ctrlm_main_queue_msg_main_control_service_settings_t *msg = (ctrlm_main_queue_msg_main_control_service_settings_t *)g_malloc(sizeof(ctrlm_main_queue_msg_main_control_service_settings_t));
-
-   if(NULL == msg) {
-      XLOGD_FATAL("Out of memory");
-      g_assert(0);
-      return(false);
-   }
-
-   sem_init(&semaphore, 0, 0);
-
-   msg->header.type       = CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_SET_VALUES;
-   msg->header.network_id = CTRLM_MAIN_NETWORK_ID_ALL;
-   msg->settings          = settings;
-   msg->semaphore         = &semaphore;
-   msg->cmd_result        = &cmd_result;
-
-   ctrlm_main_queue_msg_push(msg);
-
-   // Wait for the result semaphore to be signaled
-   XLOGD_DEBUG("Waiting for main thread to process CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_SET_VALUES request");
-   sem_wait(&semaphore);
-   sem_destroy(&semaphore);
-
-   if(cmd_result == CTRLM_MAIN_STATUS_REQUEST_SUCCESS) {
-      return(true);
-   }
-   return(false);
-}
-
-gboolean ctrlm_main_iarm_call_control_service_get_values(ctrlm_main_iarm_call_control_service_settings_t *settings) {
-   if(settings == NULL) {
-      XLOGD_ERROR("NULL parameter");
-      return(false);
-   }
-   XLOGD_INFO("");
-
-   // Signal completion of the operation
-   sem_t semaphore;
-   ctrlm_main_status_cmd_result_t cmd_result = CTRLM_MAIN_STATUS_REQUEST_PENDING;
-
-   // Allocate a message and send it to Control Manager's queue
-   ctrlm_main_queue_msg_main_control_service_settings_t *msg = (ctrlm_main_queue_msg_main_control_service_settings_t *)g_malloc(sizeof(ctrlm_main_queue_msg_main_control_service_settings_t));
-
-   if(NULL == msg) {
-      XLOGD_FATAL("Out of memory");
-      g_assert(0);
-      return(false);
-   }
-
-   sem_init(&semaphore, 0, 0);
-
-   msg->header.type       = CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_GET_VALUES;
-   msg->header.network_id = CTRLM_MAIN_NETWORK_ID_ALL;
-   msg->settings          = settings;
-   msg->semaphore         = &semaphore;
-   msg->cmd_result        = &cmd_result;
-
-   ctrlm_main_queue_msg_push(msg);
-
-   // Wait for the result semaphore to be signaled
-   XLOGD_DEBUG("Waiting for main thread to process CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_GET_VALUES request");
-   sem_wait(&semaphore);
-   sem_destroy(&semaphore);
-
-   if(cmd_result == CTRLM_MAIN_STATUS_REQUEST_SUCCESS) {
-      return(true);
-   }
-   return(false);
-}
-
-gboolean ctrlm_main_iarm_call_control_service_can_find_my_remote(ctrlm_main_iarm_call_control_service_can_find_my_remote_t *can_find_my_remote) {
-   if(can_find_my_remote == NULL) {
-      XLOGD_ERROR("NULL parameter");
-      return(false);
-   }
-   XLOGD_INFO("");
-
-   // Signal completion of the operation
-   sem_t semaphore;
-   ctrlm_main_status_cmd_result_t cmd_result = CTRLM_MAIN_STATUS_REQUEST_PENDING;
-
-   // Allocate a message and send it to Control Manager's queue
-   ctrlm_main_queue_msg_main_control_service_can_find_my_remote_t *msg = (ctrlm_main_queue_msg_main_control_service_can_find_my_remote_t *)g_malloc(sizeof(ctrlm_main_queue_msg_main_control_service_can_find_my_remote_t));
-
-   if(NULL == msg) {
-      XLOGD_FATAL("Out of memory");
-      g_assert(0);
-      return(false);
-   }
-
-   sem_init(&semaphore, 0, 0);
-
-   msg->header.type        = CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_CAN_FIND_MY_REMOTE;
-   msg->header.network_id  = ctrlm_network_id_get(can_find_my_remote->network_type);
-   msg->can_find_my_remote = can_find_my_remote;
-   msg->semaphore          = &semaphore;
-   msg->cmd_result         = &cmd_result;
-
-   ctrlm_main_queue_msg_push(msg);
-
-   // Wait for the result semaphore to be signaled
-   XLOGD_DEBUG("Waiting for main thread to process CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_CAN_FIND_MY_REMOTE request");
-   sem_wait(&semaphore);
-   sem_destroy(&semaphore);
-
-   if(cmd_result == CTRLM_MAIN_STATUS_REQUEST_SUCCESS) {
-      return(true);
-   }
-   return(false);
-}
-
-gboolean ctrlm_main_iarm_call_control_service_start_pairing_mode(ctrlm_main_iarm_call_control_service_pairing_mode_t *pairing) {
-   if(pairing == NULL) {
-      XLOGD_ERROR("NULL parameter");
-      return(false);
-   }
-   XLOGD_INFO("");
-
-   // Signal completion of the operation
-   sem_t semaphore;
-   ctrlm_main_status_cmd_result_t cmd_result = CTRLM_MAIN_STATUS_REQUEST_PENDING;
-
-   // Allocate a message and send it to Control Manager's queue
-   ctrlm_main_queue_msg_main_control_service_pairing_mode_t *msg = (ctrlm_main_queue_msg_main_control_service_pairing_mode_t *)g_malloc(sizeof(ctrlm_main_queue_msg_main_control_service_pairing_mode_t));
-
-   if(NULL == msg) {
-      XLOGD_FATAL("Out of memory");
-      g_assert(0);
-      return(false);
-   }
-
-   sem_init(&semaphore, 0, 0);
-
-   msg->header.type       = CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_START_PAIRING_MODE;
-   msg->header.network_id = CTRLM_MAIN_NETWORK_ID_ALL;
-   msg->pairing           = pairing;
-   msg->semaphore         = &semaphore;
-   msg->cmd_result        = &cmd_result;
-
-   ctrlm_main_queue_msg_push(msg);
-
-   // Wait for the result semaphore to be signaled
-   XLOGD_DEBUG("Waiting for main thread to process CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_START_PAIRING_MODE request");
-   sem_wait(&semaphore);
-   sem_destroy(&semaphore);
-
-   if(cmd_result == CTRLM_MAIN_STATUS_REQUEST_SUCCESS) {
-      return(true);
-   }
-   return(false);
-}
-
-gboolean ctrlm_main_iarm_call_control_service_end_pairing_mode(ctrlm_main_iarm_call_control_service_pairing_mode_t *pairing) {
-   if(pairing == NULL) {
-      XLOGD_ERROR("NULL parameter");
-      return(false);
-   }
-   XLOGD_INFO("");
-
-   // Signal completion of the operation
-   sem_t semaphore;
-   ctrlm_main_status_cmd_result_t cmd_result = CTRLM_MAIN_STATUS_REQUEST_PENDING;
-
-   // Allocate a message and send it to Control Manager's queue
-   ctrlm_main_queue_msg_main_control_service_pairing_mode_t *msg = (ctrlm_main_queue_msg_main_control_service_pairing_mode_t *)g_malloc(sizeof(ctrlm_main_queue_msg_main_control_service_pairing_mode_t));
-
-   if(NULL == msg) {
-      XLOGD_FATAL("Out of memory");
-      g_assert(0);
-      return(false);
-   }
-
-   sem_init(&semaphore, 0, 0);
-
-   msg->header.type       = CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_END_PAIRING_MODE;
-   msg->header.network_id = CTRLM_MAIN_NETWORK_ID_ALL;
-   msg->pairing           = pairing;
-   msg->semaphore         = &semaphore;
-   msg->cmd_result        = &cmd_result;
-
-   ctrlm_main_queue_msg_push(msg);
-
-   // Wait for the result semaphore to be signaled
-   XLOGD_DEBUG("Waiting for main thread to process CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_END_PAIRING_MODE request");
-   sem_wait(&semaphore);
-   sem_destroy(&semaphore);
-
-   if(cmd_result == CTRLM_MAIN_STATUS_REQUEST_SUCCESS) {
-      return(true);
-   }
-   return(false);
-}
-
 void ctrlm_main_iarm_call_control_service_start_pairing_mode_(ctrlm_main_iarm_call_control_service_pairing_mode_t *pairing) {
    if(pairing->network_id != CTRLM_MAIN_NETWORK_ID_ALL && !ctrlm_network_id_is_valid(pairing->network_id)) {
       pairing->result = CTRLM_IARM_CALL_RESULT_ERROR_INVALID_PARAMETER;
@@ -5263,20 +4200,24 @@ void ctrlm_discovery_remote_type_set_(const char *remote_type_str) {
 
 void ctrlm_property_write_shutdown_time(void) {
    guchar data[CTRLM_RF4CE_LEN_SHUTDOWN_TIME];
-   data[0]  = (guchar)(g_ctrlm.shutdown_time);
-   data[1]  = (guchar)(g_ctrlm.shutdown_time >> 8);
-   data[2]  = (guchar)(g_ctrlm.shutdown_time >> 16);
-   data[3]  = (guchar)(g_ctrlm.shutdown_time >> 24);
+   guint64 shutdown_time = (guint64)g_ctrlm.shutdown_time;
+   for(guchar index = 0; index < CTRLM_RF4CE_LEN_SHUTDOWN_TIME; index++) {
+      data[index] = (guchar)(shutdown_time >> (index * 8));
+   }
 
    ctrlm_db_shutdown_time_write(data, CTRLM_RF4CE_LEN_SHUTDOWN_TIME);
 }
 
 guchar ctrlm_property_write_shutdown_time(guchar *data, guchar length) {
-   if(data == NULL || length != CTRLM_RF4CE_LEN_SHUTDOWN_TIME) {
+   if(data == NULL || (length != CTRLM_RF4CE_LEN_SHUTDOWN_TIME_LEGACY && length != CTRLM_RF4CE_LEN_SHUTDOWN_TIME)) {
       XLOGD_ERROR("INVALID PARAMETERS");
       return(0);
    }
-   time_t shutdown_time = ((data[3] << 24) | (data[2] << 16) | (data[1] << 8) | data[0]);
+   guint64 shutdown_time_value = 0;
+   for(guchar index = 0; index < length; index++) {
+      shutdown_time_value |= ((guint64)data[index] << (index * 8));
+   }
+   time_t shutdown_time = (time_t)shutdown_time_value;
    
    if(g_ctrlm.shutdown_time != shutdown_time) {
       // Store the data
@@ -5339,6 +4280,7 @@ void ctrlm_crash_recovery_check() {
       if(!ctrlm_file_delete(g_ctrlm.db_path.c_str(), true)) {
          XLOGD_WARN("Failed to remove ctrlm DB.. It is possible it no longer exists");
       }
+#ifdef CTRLM_NETWORK_HAS_HAL_NVM
       // Set recovery mode in rf4ce object
       if(invalid_hal_nvm) {
          for(auto const &itr : g_ctrlm.networks) {
@@ -5346,12 +4288,11 @@ void ctrlm_crash_recovery_check() {
                itr.second->recovery_set(CTRLM_RECOVERY_TYPE_RESET);
             }
          }
-#ifdef CTRLM_NETWORK_HAS_HAL_NVM
          //Clear invalid NVM flag 
          invalid_hal_nvm = 0;
          ctrlm_recovery_property_set(CTRLM_RECOVERY_INVALID_HAL_NVM, &invalid_hal_nvm);
-#endif
       }
+#endif
       // Set crash back to 0
       crash_count = 0;
       ctrlm_recovery_property_set(CTRLM_RECOVERY_CRASH_COUNT, &crash_count);
@@ -5664,7 +4605,7 @@ void control_service_values_read_from_db() {
 
    // Call the network cs_values funcitons
    for(auto const &itr : g_ctrlm.networks) {
-      itr.second->cs_values_set(&g_ctrlm.cs_values, true);
+      itr.second->cs_values_set(&g_ctrlm.cs_values);
    }
 }
 

@@ -182,15 +182,12 @@ const char *ctrlm_rcu_controller_type_str(ctrlm_rcu_controller_type_t controller
 const char *ctrlm_rcu_reverse_cmd_result_str(ctrlm_rcu_reverse_cmd_result_t result);
 const char *ctrlm_rcu_ir_remote_types_str(ctrlm_ir_remote_type controller_type);
 
-const char *ctrlm_voice_session_result_str(ctrlm_voice_session_result_t result);
 const char *ctrlm_voice_session_end_reason_str(ctrlm_voice_session_end_reason_t reason);
 const char *ctrlm_voice_session_abort_reason_str(ctrlm_voice_session_abort_reason_t reason);
-const char *ctrlm_voice_internal_error_str(ctrlm_voice_internal_error_t error);
 const char *ctrlm_voice_reset_type_str(ctrlm_voice_reset_type_t reset_type);
 
 const char *ctrlm_device_update_iarm_load_type_str(ctrlm_device_update_iarm_load_type_t load_type);
 const char *ctrlm_device_update_iarm_load_result_str(ctrlm_device_update_iarm_load_result_t load_result);
-const char *ctrlm_device_update_image_type_str(ctrlm_device_update_image_type_t image_type);
 const char *ctrlm_bind_status_str(ctrlm_bind_status_t bind_status);
 const char *ctrlm_close_pairing_window_reason_str(ctrlm_close_pairing_window_reason reason);
 const char *ctrlm_battery_event_str(ctrlm_rcu_battery_event_t event);
@@ -225,13 +222,13 @@ char       *ctrlm_do_regex(char *re, char *str);
 bool        ctrlm_dsmgr_init();
 bool        ctrlm_dsmgr_mute_audio(bool mute);
 bool        ctrlm_dsmgr_duck_audio(bool enable, bool relative, double vol);
-bool        ctrlm_dsmgr_LED(bool on);
 bool        ctrlm_dsmgr_deinit();
 
 bool        ctrlm_is_voice_assistant(ctrlm_rcu_controller_type_t controller_type);
 ctrlm_remote_keypad_config ctrlm_get_remote_keypad_config(const char *remote_type);
 
 unsigned long long ctrlm_convert_mac_string_to_long (const char* ascii_mac);
+bool               ctrlm_validate_mac_addr_string   (const char *mac_addr, unsigned long long &ieee_address);
 std::string        ctrlm_convert_mac_long_to_string (const unsigned long long ieee_address);
 
 bool        ctrlm_archive_extract(const std::string &file_path_archive, const std::string &tmp_dir_path, const std::string &archive_file_name);

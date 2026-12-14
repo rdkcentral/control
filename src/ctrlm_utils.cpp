@@ -30,23 +30,15 @@
 #include "ctrlm_utils.h"
 #include <xr_mq.h>
 #include <map>
+#include <tuple>
+#include <string>
 #include <linux/input.h>
 #include <uuid/uuid.h>
 
-// dsMgr includes
-#include "host.hpp"
-#include "exception.hpp"
-#include "videoOutputPort.hpp"
-#include "videoOutputPortType.hpp"
-#include "videoOutputPortConfig.hpp"
-#include "audioOutputPort.hpp"
-#include "frontPanelIndicator.hpp"
-#include "manager.hpp"
-#include "dsMgr.h"
-#include "dsRpc.h"
-#include "dsDisplay.h"
+#ifdef CTRLM_THUNDER
+#include "thunder/plugins/ctrlm_thunder_plugin_display_settings.h"
+#endif
 #include <regex>
-// end dsMgr includes
 
 using std::get;
 using std::map;
@@ -293,21 +285,39 @@ void ctrlm_print_controller_status(const char *prefix, ctrlm_controller_status_t
       ERR_CHK(safec_rc);
    } else {
       time_binding_str[0]        = '\0';
-      strftime(time_binding_str,        20, "%F %T", localtime((time_t *)&status->time_binding));
+      struct tm time_info;
+      time_t time_binding = (time_t)status->time_binding;
+      if(NULL == localtime_r(&time_binding, &time_info)) {
+         XLOGD_ERROR("Failed to convert time_binding to local time");
+      } else {
+         strftime(time_binding_str,        20, "%F %T", &time_info);
+      }
    }
    if(status->time_last_key == 0) {
       safec_rc = strcpy_s(time_last_key_str, sizeof(time_last_key_str), "NEVER");
       ERR_CHK(safec_rc);
    } else {
       time_last_key_str[0]       = '\0';
-      strftime(time_last_key_str,       20, "%F %T", localtime((time_t *)&status->time_last_key));
+      struct tm time_info;
+      time_t time_last_key = (time_t)status->time_last_key;
+      if(NULL == localtime_r(&time_last_key, &time_info)) {
+         XLOGD_ERROR("Failed to convert time_last_key to local time");
+      } else {
+         strftime(time_last_key_str,       20, "%F %T", &time_info);
+      }
    }
    if(status->time_battery_update == 0) {
       safec_rc = strcpy_s(time_battery_update_str, sizeof(time_battery_update_str), "NEVER");
       ERR_CHK(safec_rc);
    } else {
       time_battery_update_str[0] = '\0';
-      strftime(time_battery_update_str, 20, "%F %T", localtime((time_t *)&status->time_battery_update));
+      struct tm time_info;
+      time_t time_battery_update = (time_t)status->time_battery_update;
+      if(NULL == localtime_r(&time_battery_update, &time_info)) {
+         XLOGD_ERROR("Failed to convert time_battery_update to local time");
+      } else {
+         strftime(time_battery_update_str, 20, "%F %T", &time_info);
+      }
    }
 
    const xlog_args_t xlog_args_info = {.options = XLOG_OPTS_DEFAULT, .color = XLOG_COLOR_NONE, .function = prefix, .line = XLOG_LINE_NONE, .level = XLOG_LEVEL_INFO, .id = XLOG_MODULE_ID, .size_max = XLOG_BUF_SIZE_DEFAULT};
@@ -347,13 +357,7 @@ const char *ctrlm_main_queue_msg_type_str(ctrlm_main_queue_msg_type_t type) {
       case CTRLM_MAIN_QUEUE_MSG_TYPE_NETWORK_PROPERTY_SET:                    return("NETWORK_PROPERTY_SET");
       case CTRLM_MAIN_QUEUE_MSG_TYPE_TERMINATE:                               return("TERMINATE");
       case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_STATUS:                             return("MAIN_STATUS");
-      case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_PROPERTY_SET:                       return("MAIN_PROPERTY_SET");
-      case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_PROPERTY_GET:                       return("MAIN_PROPERTY_GET");
-      case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_DISCOVERY_CONFIG_SET:               return("MAIN_DISCOVERY_CONFIG_SET");
-      case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_AUTOBIND_CONFIG_SET:                return("MAIN_AUTOBIND_CONFIG_SET");
-      case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_PRECOMMISSION_CONFIG_SET:           return("MAIN_PRECOMMISSION_CONFIG_SET");
       case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_FACTORY_RESET:                      return("MAIN_FACTORY_RESET");
-      case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROLLER_UNBIND:                  return("MAIN_CONTROLLER_UNBIND");
       case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_TIMEOUT_LINE_OF_SIGHT:              return("MAIN_TIMEOUT_LINE_OF_SIGHT");
       case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_TIMEOUT_AUTOBIND:                   return("MAIN_TIMEOUT_AUTOBIND");
       case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_TIMEOUT_BINDING_BUTTON:             return("MAIN_TIMEOUT_BINDING_BUTTON");
@@ -368,11 +372,6 @@ const char *ctrlm_main_queue_msg_type_str(ctrlm_main_queue_msg_type_t type) {
       case CTRLM_MAIN_QUEUE_MSG_TYPE_IR_REMOTE_USAGE:                         return("IR_REMOTE_USAGE");
       case CTRLM_MAIN_QUEUE_MSG_TYPE_LAST_KEY_INFO:                           return("LAST_KEY_INFO");
       case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_STOP_BINDING_SCREEN:                return("MAIN_STOP_BINDING_SCREEN");
-      case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_SET_VALUES:         return("CONTROL_SERVICE_SET_VALUES");
-      case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_GET_VALUES:         return("CONTROL_SERVICE_GET_VALUES");
-      case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_CAN_FIND_MY_REMOTE: return("CONTROL_SERVICE_CAN_FIND_MY_REMOTE");
-      case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_START_PAIRING_MODE: return("CONTROL_SERVICE_START_PAIRING_MODE");
-      case CTRLM_MAIN_QUEUE_MSG_TYPE_MAIN_CONTROL_SERVICE_END_PAIRING_MODE:   return("CONTROL_SERVICE_END_PAIRING_MODE");
       case CTRLM_MAIN_QUEUE_MSG_TYPE_EXPORT_CONTROLLER_LIST:                  return("EXPORT_CONTROLLER_LIST");
       default: if (type >= CTRLM_MAIN_QUEUE_MSG_TYPE_VENDOR_FIRST && type <= CTRLM_MAIN_QUEUE_MSG_TYPE_VENDOR_LAST) {
          return("VENDOR SPECIFIC MESSAGE");
@@ -671,15 +670,6 @@ const char *ctrlm_rcu_reverse_cmd_result_str(ctrlm_rcu_reverse_cmd_result_t resu
    return(ctrlm_invalid_return(result));
 }
 
-const char *ctrlm_voice_session_result_str(ctrlm_voice_session_result_t result) {
-   switch(result) {
-      case CTRLM_VOICE_SESSION_RESULT_SUCCESS: return("SUCCESS");
-      case CTRLM_VOICE_SESSION_RESULT_FAILURE: return("FAILURE");
-      case CTRLM_VOICE_SESSION_RESULT_MAX:     return("MAX");
-   }
-   return(ctrlm_invalid_return(result));
-}
-
 const char *ctrlm_voice_session_end_reason_str(ctrlm_voice_session_end_reason_t reason) {
    switch(reason) {
       case CTRLM_VOICE_SESSION_END_REASON_DONE:                 return("DONE");
@@ -711,16 +701,6 @@ const char *ctrlm_voice_session_abort_reason_str(ctrlm_voice_session_abort_reaso
       case CTRLM_VOICE_SESSION_ABORT_REASON_MAX:                   return("MAX");
    }
    return(ctrlm_invalid_return(reason));
-}
-
-const char *ctrlm_voice_internal_error_str(ctrlm_voice_internal_error_t error) {
-   switch(error) {
-      case CTRLM_VOICE_INTERNAL_ERROR_NONE:          return("NONE");
-      case CTRLM_VOICE_INTERNAL_ERROR_EXCEPTION:     return("EXCEPTION");
-      case CTRLM_VOICE_INTERNAL_ERROR_THREAD_CREATE: return("THREAD_CREATE");
-      case CTRLM_VOICE_INTERNAL_ERROR_MAX:           return("MAX");
-   }
-   return(ctrlm_invalid_return(error));
 }
 
 const char *ctrlm_voice_reset_type_str(ctrlm_voice_reset_type_t reset_type) {
@@ -759,16 +739,6 @@ const char *ctrlm_device_update_iarm_load_result_str(ctrlm_device_update_iarm_lo
       case CTRLM_DEVICE_UPDATE_IARM_LOAD_RESULT_MAX:            return("MAX");
    }
    return(ctrlm_invalid_return(load_result));
-}
-
-const char *ctrlm_device_update_image_type_str(ctrlm_device_update_image_type_t image_type) {
-   switch(image_type) {
-      case CTRLM_DEVICE_UPDATE_IMAGE_TYPE_FIRMWARE:   return("FIRMWARE");
-      case CTRLM_DEVICE_UPDATE_IMAGE_TYPE_AUDIO_DATA: return("AUDIO_DATA");
-      case CTRLM_DEVICE_UPDATE_IMAGE_TYPE_OTHER:      return("OTHER");
-      case CTRLM_DEVICE_UPDATE_IMAGE_TYPE_MAX:        return("MAX");
-   }
-   return(ctrlm_invalid_return(image_type));
 }
 
 const char *ctrlm_hal_result_str(ctrlm_hal_result_t result) {
@@ -1354,8 +1324,8 @@ static const map<uint16_t, tuple<const char*, const char*>> ctrlm_linux_key_name
    {KEY_F7,            {"Record",               "Record"}},
    {KEY_F3,            {"Search",               "Search"}},
    {KEY_F6,            {"Provider",             "Provider"}},
-   {KEY_KPDOT,         {"App A",                "App A"}},        // A key for RF4CE remotes (also asterisk key)
-   {KEY_F14,           {"Quick Access",         "Quick Access"}}, // B key for RF4CE remotes (C and D are not defined yet)
+   {KEY_KPDOT,         {"App A",                "App A"}},
+   {KEY_F14,           {"Quick Access",         "Quick Access"}},
    {KEY_KPRIGHTPAREN,  {"App 1",                "App 1"}},
    {KEY_KPLEFTPAREN,   {"App 2",                "App 2"}},
    {KEY_KPCOMMA,       {"App 3",                "App 3"}},
@@ -1379,7 +1349,8 @@ static const map<uint16_t, tuple<const char*, const char*>> ctrlm_linux_key_name
    {KEY_EQUAL,         {"Sports",               "Sports"}},
    {KEY_RIGHTBRACE,    {"Playlist/Library",     "Playlist/Library"}},
    {KEY_LEFTBRACE,     {"Live TV",              "Live TV"}},
-   {KEY_MINUS,         {"Best Of",              "Best Of"}}
+   {KEY_MINUS,         {"Best Of",              "Best Of"}},
+   {KEY_KPEQUAL,       {"Accessibility",        "Accessibility"}}
 };
 
 
@@ -1561,87 +1532,60 @@ char *ctrlm_do_regex(char *re, char *str) {
 }
 
 bool ctrlm_dsmgr_init() {
-   if(device::Manager::IsInitialized) {
-      XLOGD_INFO("DSMgr already initialized");
-      return true;
-   }
-   try {
-      device::Manager::Initialize();
-      XLOGD_INFO("DSMgr is initialized");
-   }
-   catch (...) {
-      XLOGD_WARN("Failed to initialize DSMgr");
-      return false;
-   }
    return true;
 }
 
 bool ctrlm_dsmgr_deinit() {
-   try {
-      if(device::Manager::IsInitialized) {
-         device::Manager::DeInitialize();
-      }
-   }
-   catch(...) {
-      XLOGD_WARN("Failed to deinitialize DSMgr");
-      return false;
-   }
    return true;
 }
 
 bool ctrlm_dsmgr_mute_audio(bool mute) {
-  try {
-     dsAudioDuckingAction_t action = mute ? dsAUDIO_DUCKINGACTION_START : dsAUDIO_DUCKINGACTION_STOP;
-     device::Host::getInstance().getAudioOutputPort("SPEAKER0").setAudioDucking(action, dsAUDIO_DUCKINGTYPE_ABSOLUTE, mute ? 0 : 100);
-     XLOGD_INFO("Audio is %smuted", mute?"":"un-");
-  }
-  catch(std::exception& error) {
-    XLOGD_WARN("Muting sound error : %s", error.what());
-    return false;
-  }
-  return true;
+#ifdef CTRLM_THUNDER
+   auto *ds = Thunder::DisplaySettings::ctrlm_thunder_plugin_display_settings_t::getInstance();
+   if(!ds) {
+      XLOGD_ERROR("DisplaySettings plugin not available");
+      return false;
+   }
+   bool ret = ds->set_audio_ducking(mute, false, mute ? 0 : 100);
+   if(ret) {
+      XLOGD_INFO("Audio is %smuted", mute?"":"un-");
+   } else {
+      XLOGD_WARN("Muting sound error");
+   }
+   return ret;
+#else
+   XLOGD_WARN("DisplaySettings not available (THUNDER disabled)");
+   return true;
+#endif
 }
 
 bool ctrlm_dsmgr_duck_audio(bool enable, bool relative, double vol) {
-  if(vol < 0 || vol > 1) {
+   if(vol < 0 || vol > 1) {
       XLOGD_ERROR("Invalid volume");
       return false;
-  }
-  try {
-     unsigned char level = (unsigned char)((vol * 100) + 0.5);
-
-     dsAudioDuckingAction_t action = enable   ? dsAUDIO_DUCKINGACTION_START  : dsAUDIO_DUCKINGACTION_STOP;
-     dsAudioDuckingType_t   type   = relative ? dsAUDIO_DUCKINGTYPE_RELATIVE : dsAUDIO_DUCKINGTYPE_ABSOLUTE;
-
-     device::Host::getInstance().getAudioOutputPort("SPEAKER0").setAudioDucking(action, type, level);
-
-     if(enable) {
-        XLOGD_INFO("Audio ducking enabled - type <%s> level <%u%%>", relative ? "RELATIVE" : "ABSOLUTE", level);
-     } else {
-        XLOGD_INFO("Audio ducking disabled");
-     }
-  }
-  catch(std::exception& error) {
-    XLOGD_WARN("Ducking sound error : %s", error.what());
-    return false;
-  }
-  return true;
-}
-
-bool ctrlm_dsmgr_LED(bool on) {
-  try {
-    device::FrontPanelIndicator &led =  device::FrontPanelIndicator::getInstance("Power");
-    if (on) {
-       led.setColor(0xFFFFFF);
-       led.setBrightness(100);
-    }
-    led.setState(on);
-  }
-  catch(std::exception& error) {
-    XLOGD_WARN("LED error : %s", error.what());
-    return false;
-  }
-  return true;
+   }
+#ifdef CTRLM_THUNDER
+   unsigned char level = (unsigned char)((vol * 100) + 0.5);
+   auto *ds = Thunder::DisplaySettings::ctrlm_thunder_plugin_display_settings_t::getInstance();
+   if(!ds) {
+      XLOGD_ERROR("DisplaySettings plugin not available");
+      return false;
+   }
+   bool ret = ds->set_audio_ducking(enable, relative, level);
+   if(ret) {
+      if(enable) {
+         XLOGD_INFO("Audio ducking enabled - type <%s> level <%u%%>", relative ? "RELATIVE" : "ABSOLUTE", level);
+      } else {
+         XLOGD_INFO("Audio ducking disabled");
+      }
+   } else {
+      XLOGD_WARN("Ducking sound error");
+   }
+   return ret;
+#else
+   XLOGD_WARN("DisplaySettings not available (THUNDER disabled)");
+   return true;
+#endif
 }
 
 bool ctrlm_is_voice_assistant(ctrlm_rcu_controller_type_t controller_type) {
@@ -1687,24 +1631,41 @@ unsigned long long ctrlm_convert_mac_string_to_long ( const char* apcDeviceMac) 
 
    // MAC Address Format Supported: "AA:BB:CC:DD:EE:FF\0"
    if (apcDeviceMac && (strlen(apcDeviceMac) >= 17)) {
-   lcDevHdlArr[0]  = apcDeviceMac[0];
-   lcDevHdlArr[1]  = apcDeviceMac[1];
-   lcDevHdlArr[2]  = apcDeviceMac[3];
-   lcDevHdlArr[3]  = apcDeviceMac[4];
-   lcDevHdlArr[4]  = apcDeviceMac[6];
-   lcDevHdlArr[5]  = apcDeviceMac[7];
-   lcDevHdlArr[6]  = apcDeviceMac[9];
-   lcDevHdlArr[7]  = apcDeviceMac[10];
-   lcDevHdlArr[8]  = apcDeviceMac[12];
-   lcDevHdlArr[9]  = apcDeviceMac[13];
-   lcDevHdlArr[10] = apcDeviceMac[15];
-   lcDevHdlArr[11] = apcDeviceMac[16];
+      lcDevHdlArr[0]  = apcDeviceMac[0];
+      lcDevHdlArr[1]  = apcDeviceMac[1];
+      lcDevHdlArr[2]  = apcDeviceMac[3];
+      lcDevHdlArr[3]  = apcDeviceMac[4];
+      lcDevHdlArr[4]  = apcDeviceMac[6];
+      lcDevHdlArr[5]  = apcDeviceMac[7];
+      lcDevHdlArr[6]  = apcDeviceMac[9];
+      lcDevHdlArr[7]  = apcDeviceMac[10];
+      lcDevHdlArr[8]  = apcDeviceMac[12];
+      lcDevHdlArr[9]  = apcDeviceMac[13];
+      lcDevHdlArr[10] = apcDeviceMac[15];
+      lcDevHdlArr[11] = apcDeviceMac[16];
 
-   lBTRCoreDevId = (unsigned long long) strtoll(lcDevHdlArr, NULL, 16);
+      lBTRCoreDevId = (unsigned long long) strtoll(lcDevHdlArr, NULL, 16);
    }
 
 //  XLOGD_DEBUG ("converted to long long: <0x%012llX>", lBTRCoreDevId);
    return lBTRCoreDevId;
+}
+
+bool ctrlm_validate_mac_addr_string(const char *mac_addr, unsigned long long &ieee_address) {
+   if(mac_addr == NULL || strlen(mac_addr) != 17) {
+      return(false);
+   }
+   for(size_t index = 0; index < 17; index++) {
+      if((index + 1) % 3 == 0) {
+         if(mac_addr[index] != ':') {
+            return(false);
+         }
+      } else if(!isxdigit(static_cast<unsigned char>(mac_addr[index]))) {
+         return(false);
+      }
+   }
+   ieee_address = ctrlm_convert_mac_string_to_long(mac_addr);
+   return(ieee_address != 0 && ieee_address != 0xFFFFFFFFFFFFULL);
 }
 
 std::string ctrlm_convert_mac_long_to_string ( const unsigned long long ieee_address) {
@@ -1745,48 +1706,28 @@ static bool ctrlm_rm_rf(const std::string &path, unsigned int recursive_depth = 
    /* handler to run-through the available directoreis and files */
    struct dirent *dir;
 
-   /* store the length of the path */
-   size_t path_len = strlen(path.c_str());
-
    errno = 0;
    status = true;
    while (status && (dir = readdir(handler))) {
      bool recurse_status = false;
-     size_t len;
 
      /* skip recursive calls on "." and ".." */
      if (!strcmp(dir->d_name, ".") || !strcmp(dir->d_name, "..")) {
         continue;
      }
 
-     len = path_len + strlen(dir->d_name) + 2;
-     static char ctrlm_rm_rf_buf[PATH_MAX];
-     struct stat sbuf;
-     snprintf(ctrlm_rm_rf_buf, len, "%s/%s", path.c_str(), dir->d_name);
+     string entry_path = path + "/" + dir->d_name;
      errno = 0;
-     if (0 != stat(ctrlm_rm_rf_buf, &sbuf)) {
-        int errsv = errno;
-        XLOGD_ERROR("Failed to stat %s, stat call error (%s)", ctrlm_rm_rf_buf, strerror(errsv));
-        errno = 0;
-        if( 0 != closedir(handler)) {
-          int errsv = errno;
-          XLOGD_ERROR("Failed closedir to %s, closedir call error (%s)", path.c_str(), strerror(errsv));
-        }
-        return false;
+     if(0 == unlink(entry_path.c_str())) {
+        recurse_status = true;
      } else {
-       if (S_ISDIR(sbuf.st_mode)){
-         --recursive_depth;
-         recurse_status = ctrlm_rm_rf(ctrlm_rm_rf_buf, recursive_depth);
-       } else {
-         errno = 0;
-         if(0 != unlink(ctrlm_rm_rf_buf)){
-            int errsv = errno;
-            XLOGD_ERROR("Failed unlink %s, unlink call error (%s)", ctrlm_rm_rf_buf, strerror(errsv));
-            recurse_status = false;
-         } else {
-            recurse_status = true;
-         }
-       }
+        int errsv = errno;
+        if(errsv == EISDIR || errsv == EPERM) {
+           recurse_status = ctrlm_rm_rf(entry_path, recursive_depth - 1);
+        } else {
+           XLOGD_ERROR("Failed unlink %s, unlink call error (%s)", entry_path.c_str(), strerror(errsv));
+           recurse_status = false;
+        }
      }
      status = recurse_status;
    }
@@ -2085,16 +2026,11 @@ bool ctrlm_utils_move_file_to_secure_nvm(const char *path) {
    string filename = path_str.substr(idx + 1);
    string secure_path = CTRLM_NVM_SECURE_PATH + filename;
 
-   if (ctrlm_file_exists(path)) {
-      struct stat link_stat;
-      errno = 0;
-      rc = lstat(path, &link_stat);
-      if(rc != 0) {
-         int errsv = errno;
-         XLOGD_ERROR("lstat failed on path <%s>, error = <%s>", path, strerror(errsv));
-         return false;
-      }
-
+   struct stat link_stat;
+   errno = 0;
+   rc = lstat(path, &link_stat);
+   int lstat_errno = errno;
+   if(rc == 0) {
       XLOGD_DEBUG("path <%s> is regular file? <%s>, is symbolic link? <%s>", path, S_ISREG(link_stat.st_mode) ? "TRUE":"FALSE", S_ISLNK(link_stat.st_mode) ? "TRUE":"FALSE");
       if (S_ISLNK(link_stat.st_mode)) {
          XLOGD_DEBUG("File <%s> already is a link to secure area, nothing to be done.", path);
@@ -2167,7 +2103,7 @@ bool ctrlm_utils_move_file_to_secure_nvm(const char *path) {
          }
          XLOGD_INFO("Successfully moved file to secure area and created symbolic link <%s> -> <%s>", path, secure_path.c_str());
       }
-   } else {
+   } else if(lstat_errno == ENOENT) {
       XLOGD_INFO("file <%s> does not exist, creating link to secure area.", path);
       for (retry = 0; retry < max_retries; retry++) {
          rc = symlink(secure_path.c_str(), path);
@@ -2178,6 +2114,9 @@ bool ctrlm_utils_move_file_to_secure_nvm(const char *path) {
          }
       }
       if (retry >= max_retries) { XLOGD_ERROR("Failed to create symlink after <%d> retries, returning false.", max_retries); return false; }
+   } else {
+      XLOGD_ERROR("lstat failed on path <%s>, error = <%s>", path, strerror(lstat_errno));
+      return false;
    }
    return true;
 }

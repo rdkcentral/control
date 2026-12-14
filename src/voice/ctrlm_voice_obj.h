@@ -400,6 +400,7 @@ public:
    
    // BLE
    int                   m_fd = -1;
+   uint32_t              m_audio_duration = 0;
 
     // RF4CE
    bool                                  m_use_stream_params = false;
@@ -493,7 +494,8 @@ class ctrlm_voice_t {
     ctrlm_voice_t();
     virtual ~ctrlm_voice_t();
 
-    ctrlm_voice_session_response_status_t voice_session_req(ctrlm_network_id_t network_id, ctrlm_controller_id_t controller_id, ctrlm_voice_device_t device_type, ctrlm_voice_format_t format, voice_session_req_stream_params *stream_params, const char *controller_name, const char *sw_version, const char *hw_version, double voltage, bool command_status=false, ctrlm_timestamp_t *timestamp=NULL, ctrlm_voice_session_rsp_confirm_t *cb_confirm=NULL, void **cb_confirm_param=NULL, bool use_external_data_pipe=false, bool press_and_hold=true, std::function<void(ctrlm_voice_start_audio_params_t *)> cb_start_audio=NULL, ctrlm_voice_start_audio_params_t *cb_audio_start_params=NULL, const char *transcription_in=NULL, const char *audio_file_in=NULL, const uuid_t *uuid = NULL, bool low_latency=false, bool low_cpu_util=false, int audio_fd = -1);
+    bool                                  voice_session_controller_request(unsigned long long ieee_address, uint32_t audio_duration, const uuid_t *uuid);
+    ctrlm_voice_session_response_status_t voice_session_req(ctrlm_network_id_t network_id, ctrlm_controller_id_t controller_id, ctrlm_voice_device_t device_type, ctrlm_voice_format_t format, voice_session_req_stream_params *stream_params, const char *controller_name, const char *sw_version, const char *hw_version, double voltage, bool command_status=false, ctrlm_timestamp_t *timestamp=NULL, ctrlm_voice_session_rsp_confirm_t *cb_confirm=NULL, void **cb_confirm_param=NULL, bool use_external_data_pipe=false, bool press_and_hold=true, std::function<void(ctrlm_voice_start_audio_params_t *)> cb_start_audio=NULL, ctrlm_voice_start_audio_params_t *cb_audio_start_params=NULL, const char *transcription_in=NULL, const char *audio_file_in=NULL, const uuid_t *uuid = NULL, bool low_latency=false, bool low_cpu_util=false, int audio_fd = -1, uint32_t timeout_packet_initial = 0);
     void                                  voice_session_rsp_confirm(bool result, signed long long rsp_time, unsigned int rsp_window, const std::string &err_str, ctrlm_timestamp_t *timestamp);
     bool                                  voice_session_data(ctrlm_network_id_t network_id, ctrlm_controller_id_t controller_id, const char *buffer, long unsigned int length, ctrlm_timestamp_t *timestamp=NULL, uint8_t *lqi=NULL);
     bool                                  voice_session_data(ctrlm_network_id_t network_id, ctrlm_controller_id_t controller_id, int fd, const uuid_t *uuid=NULL);
@@ -644,6 +646,7 @@ public:
     bool                  voice_is_privacy_enabled(void);
     void                  voice_privacy_enable(bool update_vsdk);
     void                  voice_privacy_disable(bool update_vsdk);
+    void                  voice_update_privacy(void);
 
     void                  voice_device_update_set_active(void);
     void                  voice_device_update_set_inactive(void);
@@ -740,7 +743,7 @@ public:
     void                 set_audio_mode(ctrlm_voice_audio_settings_t *settings);
     void                 audio_state_set(bool session);
     bool                 vsdk_is_privacy_enabled(void);
-    void                 pre_session_terminate(std::function<void(ctrlm_voice_start_audio_params_t *)> cb_start_audio,
+    void                 pre_session_terminate(const std::function<void(ctrlm_voice_start_audio_params_t *)> &cb_start_audio,
                                                ctrlm_voice_start_audio_params_t *cb_audio_start_params,
                                                ctrlm_voice_session_rsp_confirm_t *cb_confirm,
                                                void **cb_confirm_param);

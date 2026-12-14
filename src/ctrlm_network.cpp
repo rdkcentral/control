@@ -30,6 +30,13 @@
 
 using namespace std;
 
+static void ctrlm_network_term_hal_unref(ctrlm_network_term_hal_t *term_data) {
+   if(g_atomic_int_dec_and_test(&term_data->ref_count)) {
+      sem_destroy(&term_data->semaphore);
+      g_free(term_data);
+   }
+}
+
 void ctrlm_network_property_set(ctrlm_network_id_t network_id, ctrlm_hal_network_property_t property, void *value, guint32 length) {
    // Allocate a message and send it to Control Manager's queue
    ctrlm_main_queue_msg_network_property_set_t *msg = (ctrlm_main_queue_msg_network_property_set_t *)g_malloc(sizeof(ctrlm_main_queue_msg_network_property_set_t) + length);
@@ -74,10 +81,13 @@ ctrlm_obj_network_t::~ctrlm_obj_network_t() {
          XLOGD_ERROR("Failed to allocate ctrlm_network_term_hal_t");
          return;
       }
-      sem_t semaphore;
-      sem_init(&semaphore, 0, 0);
+      if(sem_init(&term_data->semaphore, 0, 0) != 0) {
+         XLOGD_ERROR("Failed to initialize termination semaphore");
+         g_free(term_data);
+         return;
+      }
 
-      term_data->semaphore  = &semaphore;
+      g_atomic_int_set(&term_data->ref_count, 2);
       term_data->term       = hal_api_term_;
       term_data->hal_thread = hal_thread_;
 
@@ -91,7 +101,7 @@ ctrlm_obj_network_t::~ctrlm_obj_network_t() {
          end_time.tv_sec += 5;
          do {
             errno = 0;
-            rc = sem_timedwait(&semaphore, &end_time);
+            rc = sem_timedwait(&term_data->semaphore, &end_time);
             if(rc == -1 && errno == EINTR) {
                XLOGD_INFO("interrupted");
             } else {
@@ -102,15 +112,17 @@ ctrlm_obj_network_t::~ctrlm_obj_network_t() {
 
       if(rc != 0) { // no response received
          XLOGD_INFO("Do NOT wait for thread to exit");
+         g_thread_unref(thread_id);
       } else {
-         sem_destroy(&semaphore);
          // Wait for thread to exit
          XLOGD_INFO("Waiting for thread to exit");
-         g_thread_join(thread_id);
+         // Coverity is likely not modeling the ownership transfer of thread_id. Use an explicitly balanced extra reference so both GLib and Coverity see correct ownership.
+         GThread *join_thread_id = g_thread_ref(thread_id);
+         g_thread_join(join_thread_id);
          g_thread_unref(thread_id);
          XLOGD_INFO("thread exited.");
-         g_free(term_data);
       }
+      ctrlm_network_term_hal_unref(term_data);
    }
 
    #ifdef CTRLM_THUNDER
@@ -315,23 +327,21 @@ gpointer ctrlm_obj_network_t::terminate_hal(gpointer data) {
 
    if(NULL == term_data->term) {
       XLOGD_INFO("hal_api_term_ is NULL");
-      return NULL;
-   }
-
-   ctrlm_hal_result_t res = term_data->term();
-   if(CTRLM_HAL_RESULT_SUCCESS != res) {
-      XLOGD_ERROR("HAL req term failed with code <%d>", (int)res);
    } else {
-      XLOGD_INFO("HAL terminated successfully");
+      ctrlm_hal_result_t res = term_data->term();
+      if(CTRLM_HAL_RESULT_SUCCESS != res) {
+         XLOGD_ERROR("HAL req term failed with code <%d>", (int)res);
+      } else {
+         XLOGD_INFO("HAL terminated successfully");
+      }
+
+      if(CTRLM_HAL_RESULT_SUCCESS == res && term_data->hal_thread) {
+         g_thread_join(term_data->hal_thread);
+      }
    }
 
-   if(CTRLM_HAL_RESULT_SUCCESS == res && term_data->hal_thread) {
-      g_thread_join(term_data->hal_thread);
-   }
-
-   if(term_data->semaphore) {
-      sem_post(term_data->semaphore);
-   }
+   sem_post(&term_data->semaphore);
+   ctrlm_network_term_hal_unref(term_data);
    return NULL;
 }
 
@@ -510,21 +520,6 @@ void ctrlm_obj_network_t::network_destroy() {
    XLOGD_INFO("Destroying %s network", name_get());
 }
 
-void ctrlm_obj_network_t::req_process_controller_link_key(void *data, int size) {
-   ctrlm_main_queue_msg_controller_link_key_t *dqm = (ctrlm_main_queue_msg_controller_link_key_t *)data;
-
-   g_assert(dqm);
-   g_assert(size == sizeof(ctrlm_main_queue_msg_controller_link_key_t));
-
-   if(dqm->cmd_result && *dqm->cmd_result == CTRLM_CONTROLLER_STATUS_REQUEST_PENDING) {
-      XLOGD_WARN("not implemented for %s network", name_get());
-      *dqm->cmd_result = CTRLM_CONTROLLER_STATUS_REQUEST_ERROR;
-   }
-   if(dqm->semaphore) {
-      sem_post(dqm->semaphore);
-   }
-}
-
 void ctrlm_obj_network_t::req_process_controller_status(void *data, int size) {
    ctrlm_main_queue_msg_controller_status_t *dqm = (ctrlm_main_queue_msg_controller_status_t *)data;
 
@@ -570,38 +565,6 @@ void ctrlm_obj_network_t::hal_init_cfm(void *data, int size) {
    }
 }
 
-void ctrlm_obj_network_t::req_process_rib_set(void *data, int size) {
-   ctrlm_main_queue_msg_rib_t *dqm = (ctrlm_main_queue_msg_rib_t *)data;
-
-   g_assert(dqm);
-   g_assert(size == sizeof(ctrlm_main_queue_msg_rib_t));
-
-   if(dqm->cmd_result && *dqm->cmd_result == CTRLM_RIB_REQUEST_PENDING) {
-      XLOGD_WARN("not implemented for %s network", name_get());
-      *dqm->cmd_result = CTRLM_RIB_REQUEST_ERROR;
-   }
-
-   if(dqm->semaphore) {
-      sem_post(dqm->semaphore);
-   }   
-}
-
-void ctrlm_obj_network_t::req_process_rib_get(void *data, int size) {
-   ctrlm_main_queue_msg_rib_t *dqm = (ctrlm_main_queue_msg_rib_t *)data;
-
-   g_assert(dqm);
-   g_assert(size == sizeof(ctrlm_main_queue_msg_rib_t));
-
-   if(dqm->cmd_result && *dqm->cmd_result == CTRLM_RIB_REQUEST_PENDING) {
-      XLOGD_WARN("not implemented for %s network", name_get());
-      *dqm->cmd_result = CTRLM_RIB_REQUEST_ERROR;
-   }
-
-   if(dqm->semaphore) {
-      sem_post(dqm->semaphore);
-   }   
-}
-
 void ctrlm_obj_network_t::req_process_network_status(void *data, int size) {
    ctrlm_main_queue_msg_main_network_status_t *dqm = (ctrlm_main_queue_msg_main_network_status_t *)data;
 
@@ -624,11 +587,6 @@ void ctrlm_obj_network_t::req_process_voice_session_begin(void *data, int size){
    ctrlm_main_queue_msg_voice_session_t *dqm = (ctrlm_main_queue_msg_voice_session_t *)data;
    g_assert(dqm);
    g_assert(size == sizeof(ctrlm_main_queue_msg_voice_session_t));
-
-   // post the semaphore just to ensure nothing blocks
-   if(dqm->semaphore) {
-      sem_post(dqm->semaphore);
-   }
 }
 
 void ctrlm_obj_network_t::req_process_voice_session_end(void *data, int size){
@@ -636,11 +594,6 @@ void ctrlm_obj_network_t::req_process_voice_session_end(void *data, int size){
    ctrlm_main_queue_msg_voice_session_t *dqm = (ctrlm_main_queue_msg_voice_session_t *)data;
    g_assert(dqm);
    g_assert(size == sizeof(ctrlm_main_queue_msg_voice_session_t));
-
-   // post the semaphore just to ensure nothing blocks
-   if(dqm->semaphore) {
-      sem_post(dqm->semaphore);
-   }
 }
 
 void ctrlm_obj_network_t::req_process_start_pairing(void *data, int size){
@@ -848,21 +801,6 @@ void ctrlm_obj_network_t::req_process_polling_action_push(void *data, int size) 
    }
 }
 
-void ctrlm_obj_network_t::req_process_chip_status(void *data, int size) {
-   ctrlm_main_queue_msg_main_chip_status_t *dqm = (ctrlm_main_queue_msg_main_chip_status_t *)data;
-
-   g_assert(dqm);
-   g_assert(size == sizeof(ctrlm_main_queue_msg_main_chip_status_t));
-   g_assert(dqm->status != NULL);
-
-   XLOGD_WARN("not implemented for %s network", name_get());
-   dqm->status->result = CTRLM_IARM_CALL_RESULT_ERROR_NOT_SUPPORTED;
-
-   if(dqm->semaphore) {
-      sem_post(dqm->semaphore);
-   }
-}
-
 void ctrlm_obj_network_t::req_process_network_managed_upgrade(void *data, int size) {
    ctrlm_main_queue_msg_network_fw_upgrade_t *dqm = (ctrlm_main_queue_msg_network_fw_upgrade_t *)data;
 
@@ -944,7 +882,7 @@ bool ctrlm_obj_network_t::discovery_config_set(ctrlm_controller_discovery_config
    return false;
 }
 
-void ctrlm_obj_network_t::cs_values_set(const ctrlm_cs_values_t *values, bool db_load) {
+void ctrlm_obj_network_t::cs_values_set(const ctrlm_cs_values_t *values) {
    XLOGD_WARN("not implemented for %s network", name_get());
 }
 

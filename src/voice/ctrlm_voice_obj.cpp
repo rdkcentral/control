@@ -20,6 +20,7 @@
 #include <sstream>
 #include <iostream>
 #include <iomanip>
+#include <utility>
 #include <unistd.h>
 #include <string.h>
 #include <semaphore.h>
@@ -155,7 +156,6 @@ ctrlm_voice_t::ctrlm_voice_t() {
         this->local_mic                       = false;
         this->local_mic_tap                   = false;
         this->local_mic_disable_via_privacy   = false;
-        
     }
 
     if(ctrlm_file_exists(BEEP_ON_KWD_FILE_VD)) {
@@ -344,9 +344,10 @@ bool ctrlm_voice_t::vsdk_is_privacy_enabled(void) {
    bool privacy = true;
 
    if(!xrsr_privacy_mode_get(&privacy)) {
-      XLOGD_ERROR("error getting privacy mode, defaulting to ON");
-      privacy = true;
+      XLOGD_ERROR("error getting privacy mode, defaulting to saved state");
+      privacy = this->voice_is_privacy_enabled();
    }
+   XLOGD_INFO("HAL privacy mode is %s", privacy ? "ON" : "OFF");
 
    return privacy;
 }
@@ -414,8 +415,6 @@ void ctrlm_voice_t::voice_sdk_close() {
 
 bool ctrlm_voice_t::voice_configure_config_file_json(json_t *obj_voice, json_t *json_obj_vsdk, bool local_conf) {
     json_config                       conf;
-    ctrlm_voice_iarm_call_settings_t *voice_settings     = NULL;
-    uint32_t                          voice_settings_len = 0;
     std::string                       init;
     (void)local_conf;
 
@@ -566,6 +565,8 @@ bool ctrlm_voice_t::voice_configure_config_file_json(json_t *obj_voice, json_t *
 
         ctrlm_db_voice_read_par_voice_status(this->prefs.par_voice_enabled);
     } else {
+        ctrlm_voice_iarm_call_settings_t *voice_settings     = NULL;
+        uint32_t                          voice_settings_len = 0;
         XLOGD_WARN("Reading voice settings from old style DB");
         ctrlm_db_voice_settings_read((guchar **)&voice_settings, &voice_settings_len);
         if(voice_settings_len == 0) {
@@ -574,8 +575,8 @@ bool ctrlm_voice_t::voice_configure_config_file_json(json_t *obj_voice, json_t *
             XLOGD_WARN("voice iarm settings is not the correct length, throwing away!");
         } else if(voice_settings != NULL) {
             this->voice_configure(voice_settings, true); // We want to write this to the database now, as this now writes to the new style DB
-            free(voice_settings);
         }
+        ctrlm_db_free((guchar *)voice_settings);
     }
 
     this->set_audio_mode(&audio_settings);
@@ -587,18 +588,6 @@ bool ctrlm_voice_t::voice_configure_config_file_json(json_t *obj_voice, json_t *
 
     // Update routes
     this->voice_sdk_update_routes();
-
-    if(this->local_mic) {
-        // Read privacy mode state from the DB in case power cycle lost HW GPIO state
-        if(this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] & CTRLM_VOICE_DEVICE_STATUS_DISABLED) {
-            XLOGD_INFO("voice is disabled, skip privacy");
-        } else {
-            bool privacy_enabled = this->voice_is_privacy_enabled();
-            if(privacy_enabled != this->vsdk_is_privacy_enabled()) {
-                privacy_enabled ? this->voice_privacy_enable(false) : this->voice_privacy_disable(false);
-            }
-        }
-    }
 
     // Set init message if read from DB
     if(!init.empty()) {
@@ -771,23 +760,32 @@ bool ctrlm_voice_t::voice_configure(json_t *settings, bool db_write) {
                 }
             }
         }
+        // the urls are present on every configure call, so only re-route when one actually changes
         if(conf.config_value_get("urlAll", url)) {
+            if(this->prefs.server_url_src_mic_tap != url || this->prefs.server_url_src_ptt != url || this->prefs.server_url_src_ff != url) {
+                update_routes = true;
+            }
             this->prefs.server_url_src_mic_tap = url;
             this->prefs.server_url_src_ptt     = url;
             this->prefs.server_url_src_ff      = std::move(url);
-            update_routes = true;
         }
         if(conf.config_value_get("urlPtt", url)) {
+            if(this->prefs.server_url_src_ptt != url) {
+                update_routes = true;
+            }
             this->prefs.server_url_src_ptt = std::move(url);
-            update_routes = true;
         }
         if(conf.config_value_get("urlHf", url)) {
+            if(this->prefs.server_url_src_ff != url) {
+                update_routes = true;
+            }
             this->prefs.server_url_src_ff  = std::move(url);
-            update_routes = true;
         }
         if(conf.config_value_get("urlMicTap", url)) {
+            if(this->prefs.server_url_src_mic_tap != url) {
+                update_routes = true;
+            }
             this->prefs.server_url_src_mic_tap  = std::move(url);
-            update_routes = true;
         }
         if(conf.config_value_get("prv", prv_enabled)) {
             this->prefs.par_voice_enabled = prv_enabled;
@@ -1204,11 +1202,31 @@ void ctrlm_voice_t::voice_session_controller_command_status_read_timeout(void) {
    }
 }
 
+bool ctrlm_voice_t::voice_session_controller_request(unsigned long long ieee_address, uint32_t audio_duration, const uuid_t *uuid) {
+    ctrlm_network_id_t network_id = ctrlm_network_id_get(CTRLM_NETWORK_TYPE_BLUETOOTH_LE);
+    if(!ctrlm_network_id_is_valid(network_id)) {
+        XLOGD_ERROR("BLE network is not available.");
+        return(false);
+    }
+
+    ctrlm_iarm_call_result_t result = CTRLM_IARM_CALL_RESULT_ERROR;
+    ctrlm_main_queue_msg_voice_session_t msg = {};
+    msg.network_id     = network_id;
+    msg.controller_id  = CTRLM_MAIN_CONTROLLER_ID_INVALID;
+    msg.ieee_address   = ieee_address;
+    msg.audio_duration = audio_duration;
+    msg.result         = &result;
+    msg.uuid           = uuid;
+
+    ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_t::req_process_voice_session_begin, &msg, sizeof(msg), NULL, network_id, true);
+    return(result == CTRLM_IARM_CALL_RESULT_SUCCESS);
+}
+
 ctrlm_voice_session_response_status_t ctrlm_voice_t::voice_session_req(ctrlm_network_id_t network_id, ctrlm_controller_id_t controller_id, 
                                                                        ctrlm_voice_device_t device_type, ctrlm_voice_format_t format,
                                                                        voice_session_req_stream_params *stream_params,
                                                                        const char *controller_name, const char *sw_version, const char *hw_version, double voltage, bool command_status,
-                                                                       ctrlm_timestamp_t *timestamp, ctrlm_voice_session_rsp_confirm_t *cb_confirm, void **cb_confirm_param, bool use_external_data_pipe, bool press_and_hold, std::function<void(ctrlm_voice_start_audio_params_t *)> cb_start_audio, ctrlm_voice_start_audio_params_t *cb_audio_start_params, const char *l_transcription_in, const char *audio_file_in, const uuid_t *uuid, bool low_latency, bool low_cpu_util, int audio_fd) {
+                                                                       ctrlm_timestamp_t *timestamp, ctrlm_voice_session_rsp_confirm_t *cb_confirm, void **cb_confirm_param, bool use_external_data_pipe, bool press_and_hold, std::function<void(ctrlm_voice_start_audio_params_t *)> cb_start_audio, ctrlm_voice_start_audio_params_t *cb_audio_start_params, const char *l_transcription_in, const char *audio_file_in, const uuid_t *uuid, bool low_latency, bool low_cpu_util, int audio_fd, uint32_t timeout_packet_initial) {
 
     ctrlm_voice_session_t *session = &this->voice_session[voice_device_to_session_group(device_type)];
 
@@ -1299,11 +1317,9 @@ ctrlm_voice_session_response_status_t ctrlm_voice_t::voice_session_req(ctrlm_net
         request_params.type = XRSR_SESSION_REQUEST_TYPE_AUDIO_FILE;
         request_params.value.audio_file.path = audio_file_in;
 
-        xrsr_audio_format_t xrsr_format;
+        xrsr_audio_format_t xrsr_format = { .type = XRSR_AUDIO_FORMAT_PCM};
         if(format.type == CTRLM_VOICE_FORMAT_OPUS) {
             xrsr_format.type = XRSR_AUDIO_FORMAT_OPUS;
-        } else {
-            xrsr_format.type = XRSR_AUDIO_FORMAT_PCM;
         }
 
         if (false == xrsr_session_request(voice_device_to_xrsr(device_type), dst_index, xrsr_format, request_params, uuid, false, false)) {
@@ -1368,6 +1384,15 @@ ctrlm_voice_session_response_status_t ctrlm_voice_t::voice_session_req(ctrlm_net
         }
     }
 
+    if(uuid != NULL) {
+        uuid_copy(session->uuid, *uuid);
+        char uuid_str[37] = {'\0'};
+        uuid_unparse_lower(*uuid, uuid_str);
+        session->uuid_str = uuid_str;
+    } else if(request_new_session) {
+        uuid_clear(session->uuid);
+        session->uuid_str.clear();
+    }
     session->is_press_and_release      = this->prefs.par_voice_enabled || !press_and_hold; // 'Press and Release' is enabled or controller does not support 'Press and Hold'
     session->is_session_by_text        = is_session_by_text;
     session->transcription_in          = is_session_by_text ? l_transcription_in : "";
@@ -1427,10 +1452,11 @@ ctrlm_voice_session_response_status_t ctrlm_voice_t::voice_session_req(ctrlm_net
 
         // Start packet timeout, but not if this is a voice session by text or file
         if(!session->is_session_by_text && !session->is_session_by_file) {
-            if(session->network_type == CTRLM_NETWORK_TYPE_IP || session->is_session_by_fifo) {
+            if(session->is_session_by_fifo) {
                 session->timeout_packet_tag = g_timeout_add(3000, ctrlm_voice_packet_timeout, NULL);
             } else {
-                session->timeout_packet_tag = g_timeout_add(this->prefs.timeout_packet_initial, ctrlm_voice_packet_timeout, NULL);
+                uint32_t timeout = timeout_packet_initial > 0 ? timeout_packet_initial : this->prefs.timeout_packet_initial;
+                session->timeout_packet_tag = g_timeout_add(timeout, ctrlm_voice_packet_timeout, NULL);
             }
         }
     }
@@ -1462,10 +1488,22 @@ bool ctrlm_voice_t::voice_session_term(std::string &session_id) {
           return(false);
       }
 
-      if(session->ipc_common_data.session_id_server == session_id) {
+      if(session->ipc_common_data.session_id_server == session_id || session->uuid_str == session_id) {
           if(session->state_src == CTRLM_VOICE_STATE_SRC_STREAMING || session->state_dst != CTRLM_VOICE_STATE_DST_READY) {
              // Cancel current speech router session
              XLOGD_INFO("session id <%s> src <%s> dst <%s>", session_id.c_str(), ctrlm_voice_state_src_str(session->state_src), ctrlm_voice_state_dst_str(session->state_dst));
+             if(session->network_type == CTRLM_NETWORK_TYPE_BLUETOOTH_LE &&
+                session->state_src == CTRLM_VOICE_STATE_SRC_STREAMING &&
+                session->network_id != CTRLM_MAIN_NETWORK_ID_INVALID && session->controller_id != CTRLM_MAIN_CONTROLLER_ID_INVALID) {
+                ctrlm_iarm_call_result_t result = CTRLM_IARM_CALL_RESULT_ERROR;
+                ctrlm_main_queue_msg_voice_session_t msg = {};
+                msg.network_id    = session->network_id;
+                msg.controller_id = session->controller_id;
+                msg.result        = &result;
+
+                ctrlm_main_queue_handler_push(CTRLM_HANDLER_NETWORK, (ctrlm_msg_handler_network_t)&ctrlm_obj_network_t::req_process_voice_session_end, &msg, sizeof(msg), NULL, session->network_id, true);
+                return(result == CTRLM_IARM_CALL_RESULT_SUCCESS);
+             }
              xrsr_session_terminate(voice_device_to_xrsr(session->voice_device));
              return(true);
           } else {
@@ -1491,7 +1529,7 @@ bool ctrlm_voice_t::voice_session_audio_stream_start(std::string &session_id) {
           return(false);
       }
 
-      if(session->ipc_common_data.session_id_server == session_id) {
+      if(session->ipc_common_data.session_id_server == session_id || session->uuid_str == session_id) {
          if(session->state_src == CTRLM_VOICE_STATE_SRC_STREAMING) {
             XLOGD_WARN("session id <%s> src <%s> dst <%s> already streaming audio", session_id.c_str(), ctrlm_voice_state_src_str(session->state_src), ctrlm_voice_state_dst_str(session->state_dst));
             return(false);
@@ -3683,87 +3721,134 @@ bool ctrlm_voice_t::voice_is_privacy_enabled(void) {
       sem_wait(&this->device_status_semaphore);
       bool value = (this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] & CTRLM_VOICE_DEVICE_STATUS_PRIVACY) ? true : false;
       sem_post(&this->device_status_semaphore);
+      XLOGD_INFO("read privacy mode is %s", value ? "ON" : "OFF");
       return(value);
    }
    return(false);
 }
 
 void ctrlm_voice_t::voice_privacy_enable(bool update_vsdk) {
-   if(this->local_mic) {
-      sem_wait(&this->device_status_semaphore);
-      if(this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] & CTRLM_VOICE_DEVICE_STATUS_PRIVACY) {
-         sem_post(&this->device_status_semaphore);
-         XLOGD_WARN("already enabled");
-         return;
-      }
+    if(!this->local_mic) {
+        return;
+    }
 
-      this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] |= CTRLM_VOICE_DEVICE_STATUS_PRIVACY;
-      ctrlm_db_voice_write_device_status(CTRLM_VOICE_DEVICE_MICROPHONE, (this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] & CTRLM_VOICE_DEVICE_STATUS_MASK_DB));
+    do {
+        sem_wait(&this->device_status_semaphore);
+        bool mic_disabled = (this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] & CTRLM_VOICE_DEVICE_STATUS_DISABLED) != 0;
+        if(mic_disabled) {
+            XLOGD_WARN("microphone is disabled, cannot enable privacy");
+            break;
+        }
+        if(this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] & CTRLM_VOICE_DEVICE_STATUS_PRIVACY) {
+            XLOGD_WARN("already enabled");
+            break;
+        }
 
-      if(this->local_mic_disable_via_privacy) {
-         if(update_vsdk && this->xrsr_opened && !xrsr_privacy_mode_set(true)) {
-            XLOGD_ERROR("xrsr_privacy_mode_set failed");
-         }
-      }
+        this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] |= CTRLM_VOICE_DEVICE_STATUS_PRIVACY;
+        ctrlm_db_voice_write_device_status(CTRLM_VOICE_DEVICE_MICROPHONE, (this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] & CTRLM_VOICE_DEVICE_STATUS_MASK_DB));
+        XLOGD_INFO("saved privacy mode ON");
 
-      sem_post(&this->device_status_semaphore);
-   }
+        if(this->local_mic_disable_via_privacy) {
+            if(update_vsdk && this->xrsr_opened && !xrsr_privacy_mode_set(true)) {
+                XLOGD_ERROR("xrsr_privacy_mode_set failed");
+            }
+        }
+    } while(0);
+    sem_post(&this->device_status_semaphore);
 }
 
 void ctrlm_voice_t::voice_privacy_disable(bool update_vsdk) {
-   if(this->local_mic) {
-      sem_wait(&this->device_status_semaphore);
-      if(!(this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] & CTRLM_VOICE_DEVICE_STATUS_PRIVACY)) {
-         sem_post(&this->device_status_semaphore);
-         XLOGD_WARN("already disabled");
-         return;
-      }
+    if(!this->local_mic) {
+        return;
+    }
 
-      this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] &= ~CTRLM_VOICE_DEVICE_STATUS_PRIVACY;
-      ctrlm_db_voice_write_device_status(CTRLM_VOICE_DEVICE_MICROPHONE, (this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] & CTRLM_VOICE_DEVICE_STATUS_MASK_DB));
+    do {            
+        sem_wait(&this->device_status_semaphore);
+        bool mic_disabled = (this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] & CTRLM_VOICE_DEVICE_STATUS_DISABLED) != 0;
+        if(mic_disabled) {
+            XLOGD_WARN("microphone is disabled, cannot disable privacy");
+            break;
+        }
+        if(!(this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] & CTRLM_VOICE_DEVICE_STATUS_PRIVACY)) {
+            XLOGD_WARN("already disabled");
+            break;
+        }
 
-      if(this->local_mic_disable_via_privacy) {
-         if(update_vsdk && this->xrsr_opened && !xrsr_privacy_mode_set(false)) {
-            XLOGD_ERROR("xrsr_privacy_mode_set failed");
-         }
-      }
-      sem_post(&this->device_status_semaphore);
-   }
+        this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] &= ~CTRLM_VOICE_DEVICE_STATUS_PRIVACY;
+        ctrlm_db_voice_write_device_status(CTRLM_VOICE_DEVICE_MICROPHONE, (this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] & CTRLM_VOICE_DEVICE_STATUS_MASK_DB));
+        XLOGD_INFO("saved privacy mode OFF");
+
+        if(this->local_mic_disable_via_privacy) {
+            if(update_vsdk && this->xrsr_opened && !xrsr_privacy_mode_set(false)) {
+                XLOGD_ERROR("xrsr_privacy_mode_set failed");
+            }
+        }
+    }
+    while(0);
+    sem_post(&this->device_status_semaphore);
+}
+
+void ctrlm_voice_t::voice_update_privacy() {
+    if(!this->local_mic) {
+        return;
+    }
+
+    // If the mic is disabled or vsdk is not available or in case of vsdk error, preserve the existing ctrlm/DB privacy state.
+    sem_wait(&this->device_status_semaphore);
+    bool mic_disabled = (this->device_status[CTRLM_VOICE_DEVICE_MICROPHONE] & CTRLM_VOICE_DEVICE_STATUS_DISABLED) != 0;
+    sem_post(&this->device_status_semaphore);
+
+    if(mic_disabled) {
+        XLOGD_INFO("voice is disabled, skip");
+        return;
+    }
+
+    bool privacy_vsdk = true;
+    bool privacy_ctrlm = this->voice_is_privacy_enabled();
+    if(!this->xrsr_opened || !xrsr_privacy_mode_get(&privacy_vsdk)) {
+        XLOGD_WARN("failed to get SDK privacy state, keeping stored state as %s", privacy_ctrlm ? "ON" : "OFF");
+        return;
+    }
+    XLOGD_INFO("SDK privacy mode is %s, CTRL-M privacy mode is %s", privacy_vsdk ? "ON" : "OFF", privacy_ctrlm ? "ON" : "OFF");
+    if(privacy_vsdk != privacy_ctrlm) {
+        XLOGD_INFO("privacy modes differ, updating CTRL-M to match SDK");
+        privacy_vsdk ? this->voice_privacy_enable(false) : this->voice_privacy_disable(false);
+    }
 }
 
 void ctrlm_voice_t::voice_device_enable(ctrlm_voice_device_t device, bool db_write, bool *update_routes) {
     sem_wait(&this->device_status_semaphore);
-    if((this->device_status[device] & CTRLM_VOICE_DEVICE_STATUS_DISABLED) == 0x00) { // if device IS NOT disabled
-        sem_post(&this->device_status_semaphore);
-        XLOGD_WARN("already enabled");
-        return;
-    }
-    this->device_status[device] &= ~CTRLM_VOICE_DEVICE_STATUS_DISABLED;
-    if(db_write) {
-        ctrlm_db_voice_write_device_status(device, (this->device_status[device] & CTRLM_VOICE_DEVICE_STATUS_MASK_DB));
-    }
-    if(update_routes != NULL) {
-        *update_routes = true;
-    }
-
+    do {
+        if((this->device_status[device] & CTRLM_VOICE_DEVICE_STATUS_DISABLED) == 0x00) { // if device IS NOT disabled
+            XLOGD_WARN("already enabled");
+            break;
+        }
+        this->device_status[device] &= ~CTRLM_VOICE_DEVICE_STATUS_DISABLED;
+        if(db_write) {
+            ctrlm_db_voice_write_device_status(device, (this->device_status[device] & CTRLM_VOICE_DEVICE_STATUS_MASK_DB));
+        }
+        if(update_routes != NULL) {
+            *update_routes = true;
+        }
+    } while(0);
     sem_post(&this->device_status_semaphore);
 }
 
 void ctrlm_voice_t::voice_device_disable(ctrlm_voice_device_t device, bool db_write, bool *update_routes) {
     sem_wait(&this->device_status_semaphore);
-    if(this->device_status[device] & CTRLM_VOICE_DEVICE_STATUS_DISABLED) { // if device IS disabled
-        sem_post(&this->device_status_semaphore);
-        XLOGD_WARN("already disabled");
-        return;
-    }
-    this->device_status[device] |= CTRLM_VOICE_DEVICE_STATUS_DISABLED;
-    if(db_write) {
-        ctrlm_db_voice_write_device_status(device, (this->device_status[device] & CTRLM_VOICE_DEVICE_STATUS_MASK_DB));
-    }
-    if(update_routes != NULL) {
-        *update_routes = true;
-    }
-
+    do {
+        if(this->device_status[device] & CTRLM_VOICE_DEVICE_STATUS_DISABLED) { // if device IS disabled
+            XLOGD_WARN("already disabled");
+            break;
+        }
+        this->device_status[device] |= CTRLM_VOICE_DEVICE_STATUS_DISABLED;
+        if(db_write) {
+            ctrlm_db_voice_write_device_status(device, (this->device_status[device] & CTRLM_VOICE_DEVICE_STATUS_MASK_DB));
+        }
+        if(update_routes != NULL) {
+            *update_routes = true;
+        }
+    } while(0);
     sem_post(&this->device_status_semaphore);
 }
 
@@ -3870,8 +3955,6 @@ xrsr_power_mode_t voice_xrsr_power_map(ctrlm_power_state_t ctrlm_power_state) {
 }
 
 void ctrlm_voice_t::voice_rfc_retrieved_handler(const ctrlm_rfc_attr_t& attr) {
-    bool enabled = true;
-
     XLOGD_INFO("processing RFC values");
 
     attr.get_rfc_value(JSON_INT_NAME_VOICE_VREX_REQUEST_TIMEOUT,         this->prefs.timeout_vrex_connect,0);
@@ -3992,6 +4075,7 @@ void ctrlm_voice_t::voice_rfc_retrieved_handler(const ctrlm_rfc_attr_t& attr) {
     }
 
     if(attr.get_rfc_value(JSON_BOOL_NAME_VOICE_FORCE_VOICE_SETTINGS, this->prefs.force_voice_settings) && this->prefs.force_voice_settings) {
+        bool enabled = true;
         attr.get_rfc_value(JSON_BOOL_NAME_VOICE_ENABLE,                      enabled);
         attr.get_rfc_value(JSON_STR_NAME_VOICE_URL_SRC_PTT,                  this->prefs.server_url_src_ptt);
         attr.get_rfc_value(JSON_STR_NAME_VOICE_URL_SRC_FF,                   this->prefs.server_url_src_ff);
@@ -4013,6 +4097,7 @@ void ctrlm_voice_t::voice_rfc_retrieved_handler(const ctrlm_rfc_attr_t& attr) {
 }
 
 void ctrlm_voice_t::vsdk_rfc_retrieved_handler(const ctrlm_rfc_attr_t& attr) {
+    XLOGD_INFO("processing RFC values");
     json_t *obj_vsdk = NULL;
     if(attr.get_rfc_json_value(&obj_vsdk) && obj_vsdk) {
         XLOGD_INFO("VSDK values from XCONF, reopening xrsr..");
@@ -4021,7 +4106,12 @@ void ctrlm_voice_t::vsdk_rfc_retrieved_handler(const ctrlm_rfc_attr_t& attr) {
         }
         // This is temporary until the VSDK supports receiving a config on the fly
         this->voice_sdk_close();
-        this->voice_sdk_open(obj_vsdk);
+        if(this->vsdk_config) {
+            json_decref(this->vsdk_config);
+            this->vsdk_config = NULL;
+        }
+        this->vsdk_config = obj_vsdk; // Transfer ownership
+        this->voice_sdk_open(this->vsdk_config);
         this->voice_sdk_update_routes();
 
         // Set init message if read from shared memory
@@ -4038,7 +4128,6 @@ void ctrlm_voice_t::vsdk_rfc_retrieved_handler(const ctrlm_rfc_attr_t& attr) {
         } else {
             this->voice_init_set(init.c_str(), false);
         }
-        json_decref(obj_vsdk);
     }
 }
 
@@ -4091,7 +4180,7 @@ void ctrlm_voice_t::url_hostname_pattern_add(const char *pattern) {
         }
     } while(1);
 
-    this->prefs.server_hosts.push_back(regex);
+    this->prefs.server_hosts.push_back(std::move(regex));
 }
 
 void ctrlm_voice_t::url_hostname_patterns(const std::vector<std::string> &obj_server_hosts) {
@@ -4103,7 +4192,7 @@ void ctrlm_voice_t::url_hostname_patterns(const std::vector<std::string> &obj_se
     }
 }
 
-void ctrlm_voice_t::pre_session_terminate(std::function<void(ctrlm_voice_start_audio_params_t *)> cb_start_audio, ctrlm_voice_start_audio_params_t *cb_audio_start_params, ctrlm_voice_session_rsp_confirm_t *cb_confirm, void **cb_confirm_param) {
+void ctrlm_voice_t::pre_session_terminate(const std::function<void(ctrlm_voice_start_audio_params_t *)> &cb_start_audio, ctrlm_voice_start_audio_params_t *cb_audio_start_params, ctrlm_voice_session_rsp_confirm_t *cb_confirm, void **cb_confirm_param) {
     if (cb_start_audio != nullptr && cb_audio_start_params != nullptr) {
         if(cb_confirm != NULL && cb_confirm_param != NULL) {
            cb_audio_start_params->m_cb_confirm_voice_obj = ctrlm_voice_session_response_confirm;

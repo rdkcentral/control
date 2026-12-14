@@ -1792,9 +1792,9 @@ static bool ctrlm_rm_rf(const std::string &path_in, unsigned int recursive_depth
    int dir_fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
    if(dir_fd < 0) {
       int errsv = errno;
-      struct stat link_stat;
-      if((errsv == ELOOP || errsv == ENOTDIR) && 0 == lstat(path.c_str(), &link_stat) && (S_ISLNK(link_stat.st_mode) || S_ISREG(link_stat.st_mode))) {
-         // The path itself is a symlink or file: remove only that, never its target
+      if(errsv == ELOOP || errsv == ENOTDIR) {
+         // The path itself is not a directory (e.g. a symlink): remove only that entry, never its target.
+         // unlink() never follows a symlink and fails on a directory, so no separate type check is needed.
          errno = 0;
          if(0 != unlink(path.c_str())) {
             errsv = errno;

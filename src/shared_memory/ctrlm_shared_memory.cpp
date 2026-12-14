@@ -105,7 +105,22 @@ bool ctrlm_sm_init() {
    if(!ctrlm_sm_segment_trusted(&buf)) {
       XLOGD_WARN("Discarding untrusted shared memory region uid <%u> mode <%o> size <%lld>", (unsigned int)buf.st_uid, (unsigned int)(buf.st_mode & 0777), (long long)buf.st_size);
       ctrlm_sm_term(true);
-      return(false);
+
+      // Replace it with a private segment and continue; O_EXCL fails if someone recreated it after the unlink
+      errno = 0;
+      g_ctrlm_sm.fd = shm_open(CTRLM_SHARED_MEMORY_NAME, O_CREAT | O_EXCL | O_RDWR, S_IRUSR | S_IWUSR);
+      if(g_ctrlm_sm.fd < 0) {
+         int errsv = errno;
+         XLOGD_ERROR("Unable to recreate shared memory <%s>", strerror(errsv));
+         return(false);
+      }
+      errno = 0;
+      if(fstat(g_ctrlm_sm.fd, &buf)) {
+         int errsv = errno;
+         XLOGD_ERROR("Unable to stat shared memory <%s>", strerror(errsv));
+         ctrlm_sm_term(true);
+         return(false);
+      }
    }
 
    // shm_open applies the umask to the mode, so set owner read/write explicitly

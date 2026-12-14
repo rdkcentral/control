@@ -81,12 +81,21 @@ FwImageFile::FwImageFile(const string &filePath)
 {
     m_path = filePath;
 
-    int fd = open(filePath.c_str(), O_CLOEXEC|O_RDONLY);
+    // Never follow a symlink or open anything other than a regular file.  O_NONBLOCK stops a FIFO from
+    // blocking the open before it can be rejected; it has no effect on reads from a regular file.
+    int fd = open(filePath.c_str(), O_CLOEXEC|O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
     if (fd < 0) {
         int errsv = errno;
         XLOGD_ERROR("failed to open fw file @ '%s', error <%s>", 
                 filePath.c_str(), strerror(errsv));
         m_error = strerror(errsv);
+        return;
+    }
+    struct stat fileStat;
+    if (fstat(fd, &fileStat) != 0 || !S_ISREG(fileStat.st_mode)) {
+        XLOGD_ERROR("fw file @ '%s' is not a regular file", filePath.c_str());
+        m_error = "Firmware file is not a regular file";
+        close(fd);
         return;
     }
     m_fd = fd;

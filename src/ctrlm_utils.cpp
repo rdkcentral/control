@@ -2086,18 +2086,25 @@ bool ctrlm_archive_extract(const std::string &file_path_archive, const std::stri
       return false;
    }
 
+   // The staging tree is trusted from here on, so earlier or partial extraction output can be removed safely
    errno = 0;
-   if(0 != mkdir(dest_path.c_str(), S_IRWXU | S_IRWXG)){
+   int rc = mkdir(dest_path.c_str(), S_IRWXU | S_IRWXG);
+   if(rc != 0 && errno == EEXIST) {
+      XLOGD_INFO("dest_path <%s> already exists, removing it...", dest_path.c_str());
+      if(!ctrlm_utils_rm_rf(dest_path)) {
+         return false;
+      }
+      errno = 0;
+      rc = mkdir(dest_path.c_str(), S_IRWXU | S_IRWXG);
+   }
+   if(rc != 0){
       int errsv = errno;
       XLOGD_ERROR("Failed to mkdir, mkdir error (%s)", strerror(errsv));
       return false;
    }
-   if(!ctrlm_utils_staging_dir_make(dest_path)) {
-      return false;
-   }
-
-   if( true != ctrlm_tar_archive_extract(file_path_archive, dest_path)) {
+   if(!ctrlm_utils_staging_dir_make(dest_path) || true != ctrlm_tar_archive_extract(file_path_archive, dest_path)) {
       XLOGD_WARN("Failed to extract the archive due to ctrlm_tar_archive_extract call error");
+      ctrlm_utils_rm_rf(dest_path);
       return false;
    }
    return true;

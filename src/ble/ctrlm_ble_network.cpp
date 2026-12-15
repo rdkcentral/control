@@ -1527,10 +1527,8 @@ void ctrlm_obj_network_ble_t::req_process_network_managed_upgrade(void *data, in
 
       string dest_path = string(dqm->temp_dir_path) + "ctrlm/" + archive_file_name;
 
-      if (ctrlm_file_exists(dest_path.c_str())) {
-         XLOGD_INFO("dest_path <%s> already exists, removing it...", dest_path.c_str());
-         ctrlm_archive_remove(dest_path);
-      }
+      // ctrlm_archive_extract checks the staging tree before replacing any earlier extraction or cleaning up a
+      // failed one; nothing is removed here so that an untrusted path is never traversed
       if (ctrlm_archive_extract(archive_file_path, dqm->temp_dir_path, archive_file_name)) {
          //extract metadata from image.xml
          ctrlm_ble_upgrade_image_info_t image_info;
@@ -1541,7 +1539,6 @@ void ctrlm_obj_network_ble_t::req_process_network_managed_upgrade(void *data, in
          }
       } else {
          XLOGD_ERROR("Failed to extract <%s>, discarding it", archive_file_path.c_str());
-         ctrlm_archive_remove(dest_path);
       }
 
       // Allocate a message and send it to Control Manager's queue

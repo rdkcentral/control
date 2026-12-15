@@ -1621,7 +1621,6 @@ gpointer ctrlm_device_update_thread(gpointer param) {
          case DEVICE_UPDATE_QUEUE_MSG_TYPE_IMAGE_UNSTAGE: {
             device_update_queue_msg_unstage_t *unstage = (device_update_queue_msg_unstage_t *)msg;
             XLOGD_INFO("UNLOAD image id %u", unstage->image_id);
-            ctrlm_device_update_rf4ce_image_info_t *image_info = &(*g_ctrlm_device_update.rf4ce_images)[unstage->image_id];
             ctrlm_device_update_rf4ce_session_t    *session_info;
 
             if(g_ctrlm_device_update.rf4ce_sessions.count(unstage->controller_id) == 0) {

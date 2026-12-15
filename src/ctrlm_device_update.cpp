@@ -226,12 +226,13 @@ static gboolean ctrlm_device_update_rf4ce_is_software_version_not_equal(version_
 static void     ctrlm_device_update_device_get_from_session(ctrlm_device_update_rf4ce_session_t *session, ctrlm_device_update_device_t *device);
 static void     ctrlm_device_update_rfc_values_retrieved(const ctrlm_rfc_attr_t& attr);
 
-static void     ctrlm_device_update_tmp_dir_make();
+static bool     ctrlm_device_update_tmp_dir_make();
 static void     ctrlm_device_update_tmp_dir_remove();
-static void     ctrlm_device_update_rf4ce_tmp_dir_make();
+static bool     ctrlm_device_update_rf4ce_tmp_dir_make();
 static void     ctrlm_device_update_rf4ce_tmp_dir_remove();
-static bool     ctrlm_device_update_rf4ce_archive_extract(string file_path_archive, string file_name_archive);
-static void     ctrlm_device_update_rf4ce_archive_remove(const std::string &file_name_archive);
+static bool     ctrlm_device_update_rf4ce_archive_extract(string file_path_archive, string dir_name);
+static void     ctrlm_device_update_rf4ce_archive_remove(const std::string &dir_name);
+static string   ctrlm_device_update_rf4ce_image_dir_name(guint16 image_id);
 static gboolean ctrlm_device_update_rf4ce_image_stage(ctrlm_controller_id_t controller_id, guint16 image_id, guint32 session_count, guint32 rf4ce_session_count, guint32 reader_count);
 static gboolean ctrlm_device_update_rf4ce_image_unstage(ctrlm_controller_id_t controller_id, guint16 image_id, guint32 session_count, guint32 rf4ce_session_count, guint32 reader_count);
 static gboolean ctrlm_device_update_rf4ce_image_read_next_chunk(ctrlm_controller_id_t controller_id, guint16 image_id, guint32 *offset);
@@ -1067,14 +1068,9 @@ gboolean ctrlm_device_update_image_info_get(const std::string &filename, ctrlm_d
    return true;
 }
 
-void ctrlm_device_update_tmp_dir_make() {
+bool ctrlm_device_update_tmp_dir_make() {
    XLOGD_INFO("<%s>", g_ctrlm_device_update.prefs.temp_file_path.c_str());
-   errno = 0;
-   if(0 != mkdir(g_ctrlm_device_update.prefs.temp_file_path.c_str(), S_IRWXU | S_IRWXG)){
-      int errsv = errno;
-      XLOGD_ERROR("Failed to mkdir, mkdir error (%s)", strerror(errsv));
-      return;
-   }
+   return(ctrlm_utils_staging_dir_make(g_ctrlm_device_update.prefs.temp_file_path));
 }
 
 void ctrlm_device_update_tmp_dir_remove() {
@@ -1084,15 +1080,10 @@ void ctrlm_device_update_tmp_dir_remove() {
    }
 }
 
-void ctrlm_device_update_rf4ce_tmp_dir_make() {
+bool ctrlm_device_update_rf4ce_tmp_dir_make() {
    string dir = g_ctrlm_device_update.prefs.temp_file_path + "rf4ce/";
    XLOGD_INFO("<%s>", dir.c_str());
-   errno = 0;
-   if(0 != mkdir(dir.c_str(), S_IRWXU | S_IRWXG)){
-      int errsv = errno;
-      XLOGD_ERROR("Failed to mkdir, mkdir error (%s)", strerror(errsv));
-      return;
-   }
+   return(ctrlm_utils_staging_dir_make(dir));
 }
 
 void ctrlm_device_update_rf4ce_tmp_dir_remove() {
@@ -1103,50 +1094,42 @@ void ctrlm_device_update_rf4ce_tmp_dir_remove() {
    }
 }
 
-gboolean ctrlm_device_update_rf4ce_check_dir_exists(string path){
-   struct stat st;
-   XLOGD_INFO("test for dir <%s>", path.c_str());
-
-   if(stat(path.c_str(),&st) == 0){
-       if((st.st_mode & S_IFDIR) != 0){
-           return true;
-       }
+// Extracts the archive into its own freshly created directory rf4ce/<dir_name>/ inside the trusted staging tree.
+// On any failure, including a directory that already exists, nothing from the archive may be used and whatever
+// was written is removed.
+bool ctrlm_device_update_rf4ce_archive_extract(string file_path_archive, string dir_name) {
+   string dir = g_ctrlm_device_update.prefs.temp_file_path + "rf4ce/" + dir_name + "/";
+   if(!ctrlm_device_update_tmp_dir_make() || !ctrlm_device_update_rf4ce_tmp_dir_make()) {
+      XLOGD_ERROR("staging directory is not trusted, abandoning <%s>", file_path_archive.c_str());
+      return(false);
    }
-   XLOGD_INFO("dir not found <%s>", path.c_str());
-   return false;
-}
-
-// Extracts the archive into its own freshly created directory.  On any failure, including a directory that
-// already exists, nothing from the archive may be used and whatever was written is removed.
-bool ctrlm_device_update_rf4ce_archive_extract(string file_path_archive, string file_name_archive) {
-   string dir = g_ctrlm_device_update.prefs.temp_file_path + "rf4ce/" + file_name_archive + "/";
-   // if we get here we need the tmp directories, so check for and create them if they do not exist;
-   if(ctrlm_device_update_rf4ce_check_dir_exists(g_ctrlm_device_update.prefs.temp_file_path + "rf4ce/")==false){
-      ctrlm_device_update_tmp_dir_make();
-      ctrlm_device_update_rf4ce_tmp_dir_make();
-   }
-   XLOGD_INFO("<%s> <%s>", file_name_archive.c_str(), dir.c_str());
+   XLOGD_INFO("<%s> <%s>", dir_name.c_str(), dir.c_str());
    errno = 0;
    if(0 != mkdir(dir.c_str(), S_IRWXU | S_IRWXG)){
       int errsv = errno;
       XLOGD_ERROR("Failed to mkdir, mkdir error (%s)", strerror(errsv));
       if(errsv == EEXIST) {
-         ctrlm_device_update_rf4ce_archive_remove(file_name_archive);
+         ctrlm_device_update_rf4ce_archive_remove(dir_name);
       }
       return(false);
    }
 
-   if( true != ctrlm_tar_archive_extract(file_path_archive, dir) ) {
+   if(!ctrlm_utils_staging_dir_make(dir) || true != ctrlm_tar_archive_extract(file_path_archive, dir) ) {
       XLOGD_ERROR("Failed to extract the archive <%s>, discarding it", file_path_archive.c_str());
-      ctrlm_device_update_rf4ce_archive_remove(file_name_archive);
+      ctrlm_device_update_rf4ce_archive_remove(dir_name);
       return(false);
    }
    return(true);
 }
 
-void ctrlm_device_update_rf4ce_archive_remove(const std::string &file_name_archive) {
-   std::string dir = g_ctrlm_device_update.prefs.temp_file_path + "rf4ce/" + file_name_archive + "/";
-   XLOGD_INFO("<%s> <%s>", file_name_archive.c_str(), dir.c_str());
+// Each staged image gets its own extraction directory; images registered from the same archive must not share one
+string ctrlm_device_update_rf4ce_image_dir_name(guint16 image_id) {
+   return((*g_ctrlm_device_update.rf4ce_images)[image_id].file_name_archive + "." + std::to_string(image_id));
+}
+
+void ctrlm_device_update_rf4ce_archive_remove(const std::string &dir_name) {
+   std::string dir = g_ctrlm_device_update.prefs.temp_file_path + "rf4ce/" + dir_name + "/";
+   XLOGD_INFO("<%s> <%s>", dir_name.c_str(), dir.c_str());
    if( true != ctrlm_utils_rm_rf(dir) ) {
       XLOGD_WARN("Failed to remove \"%s\" due to ctrlm_utils_rm_rf call error", dir.c_str());
    }
@@ -1500,13 +1483,13 @@ gpointer ctrlm_device_update_thread(gpointer param) {
             }
             if(stage->reader_count == 1) { // Image is NOT already extracted
                // Extract files from archive
-               if(!ctrlm_device_update_rf4ce_archive_extract(image_info->file_path_archive, image_info->file_name_archive)) {
+               if(!ctrlm_device_update_rf4ce_archive_extract(image_info->file_path_archive, ctrlm_device_update_rf4ce_image_dir_name(stage->image_id))) {
                   break;
                }
             }
 
             // Open the file with read access
-            string file_path_image = g_ctrlm_device_update.prefs.temp_file_path + "rf4ce/" + image_info->file_name_archive + "/" + image_info->file_name_image;
+            string file_path_image = g_ctrlm_device_update.prefs.temp_file_path + "rf4ce/" + ctrlm_device_update_rf4ce_image_dir_name(stage->image_id) + "/" + image_info->file_name_image;
 
             XLOGD_INFO("Opening image file <%s>", file_path_image.c_str());
 
@@ -1674,7 +1657,7 @@ gpointer ctrlm_device_update_thread(gpointer param) {
             DEVICE_UPDATE_MUTEX_UNLOCK();
             if(unstage->reader_count == 0) { // No more readers are using this image
                // Delete the extracted archive
-               ctrlm_device_update_rf4ce_archive_remove(image_info->file_name_archive);
+               ctrlm_device_update_rf4ce_archive_remove(ctrlm_device_update_rf4ce_image_dir_name(unstage->image_id));
             }
             if(unstage->rf4ce_session_count == 0) {
                // Clean up the temp directory

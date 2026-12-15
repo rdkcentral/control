@@ -270,6 +270,11 @@ bool ctrlm_utils_is_valid_uuid(const std::string &uuid);
 // Returns true if name is a single path component: not empty, not "." or "..", and without '/'.
 bool ctrlm_utils_is_bare_filename(const std::string &name);
 
+// Creates the staging directory if needed and makes sure it is a real directory that only ctrlm can modify,
+// inside a parent other users can't rename entries in.  An untrusted entry is removed (never following links)
+// and recreated once.  Returns false if the directory can't be made trustworthy.
+bool ctrlm_utils_staging_dir_make(const std::string &path);
+
 #ifdef __cplusplus
 }
 #endif

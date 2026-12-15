@@ -1828,6 +1828,75 @@ bool ctrlm_utils_rm_rf(const std::string &path){
    return status;
 }
 
+// A directory is trusted when only ctrlm's user (and its group) can change its entries.  For a parent, a
+// root-owned sticky directory such as /tmp is also accepted: other users can't rename or remove its entries.
+static bool ctrlm_utils_dir_fd_trusted(int fd, bool allow_root_sticky) {
+   struct stat st;
+   if(0 != fstat(fd, &st) || !S_ISDIR(st.st_mode)) {
+      return(false);
+   }
+   if(allow_root_sticky && st.st_uid == 0 && (st.st_mode & S_ISVTX)) {
+      return(true);
+   }
+   if(st.st_uid != geteuid() || (st.st_mode & S_IWOTH)) {
+      return(false);
+   }
+   return(!(st.st_mode & S_IWGRP) || st.st_gid == getegid());
+}
+
+bool ctrlm_utils_staging_dir_make(const std::string &path_in) {
+   std::string path = path_in;
+   while(path.length() > 1 && path.back() == '/') {
+      path.pop_back();
+   }
+   if(path.empty() || path == "/") {
+      XLOGD_ERROR("invalid staging dir <%s>", path_in.c_str());
+      return(false);
+   }
+   size_t      slash  = path.rfind('/');
+   std::string parent = (slash == std::string::npos) ? "." : ((slash == 0) ? "/" : path.substr(0, slash));
+
+   errno = 0;
+   int parent_fd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+   if(parent_fd < 0) {
+      int errsv = errno;
+      XLOGD_ERROR("unable to open parent of staging dir <%s> <%s>", path.c_str(), strerror(errsv));
+      return(false);
+   }
+   bool parent_trusted = ctrlm_utils_dir_fd_trusted(parent_fd, true);
+   close(parent_fd);
+   if(!parent_trusted) {
+      XLOGD_ERROR("parent of staging dir <%s> is writable by other users", path.c_str());
+      return(false);
+   }
+
+   for(int attempt = 0; attempt < 2; attempt++) {
+      errno = 0;
+      if(0 != mkdir(path.c_str(), S_IRWXU | S_IRWXG) && errno != EEXIST) {
+         int errsv = errno;
+         XLOGD_ERROR("unable to create staging dir <%s> <%s>", path.c_str(), strerror(errsv));
+         return(false);
+      }
+      int  fd      = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      bool trusted = (fd >= 0 && ctrlm_utils_dir_fd_trusted(fd, false));
+      if(fd >= 0) {
+         close(fd);
+      }
+      if(trusted) {
+         return(true);
+      }
+      if(attempt == 0) {
+         // Not a directory ctrlm owns (e.g. a symlink or another user's directory): remove it without following links
+         XLOGD_WARN("replacing untrusted staging dir <%s>", path.c_str());
+         if(!ctrlm_utils_rm_rf(path)) {
+            break;
+         }
+      }
+   }
+   XLOGD_ERROR("unable to create a trusted staging dir <%s>", path.c_str());
+   return(false);
+}
+
 static bool ctrlm_tar_archive_copy_data(struct archive *arch, struct archive *disk) {
    const void *buff;
    size_t      size;
@@ -1988,50 +2057,42 @@ bool ctrlm_tar_archive_extract(const std::string &archive_path, const std::strin
 
 void ctrlm_archive_extract_tmp_dir_make(const std::string &tmp_dir_path) {
    XLOGD_INFO("<%s>", tmp_dir_path.c_str());
-   errno = 0;
-   if(0 != mkdir(tmp_dir_path.c_str(), S_IRWXU | S_IRWXG)){
-      int errsv = errno;
-      XLOGD_ERROR("Failed to mkdir, mkdir error (%s)", strerror(errsv));
-      return;
-   }
+   ctrlm_utils_staging_dir_make(tmp_dir_path);
 }
 
 void ctrlm_archive_extract_ble_tmp_dir_make(const std::string &tmp_dir_path) {
    string dir = tmp_dir_path + "ctrlm/";
    XLOGD_DEBUG("<%s>", dir.c_str());
-   errno = 0;
-   if(0 != mkdir(dir.c_str(), S_IRWXU | S_IRWXG)){
-      int errsv = errno;
-      XLOGD_ERROR("Failed to mkdir, mkdir error (%s)", strerror(errsv));
-      return;
-   }
+   ctrlm_utils_staging_dir_make(dir);
 }
 
 bool ctrlm_archive_extract_ble_check_dir_exists(const std::string &path){
-   struct stat st;
-   XLOGD_DEBUG("test for dir <%s>", path.c_str());
-
-   if(stat(path.c_str(),&st) == 0){
-       if((st.st_mode & S_IFDIR) != 0){
-           return true;
-       }
+   // A symlink does not count as an existing directory
+   errno = 0;
+   int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+   if(fd < 0) {
+      XLOGD_DEBUG("dir not found <%s>", path.c_str());
+      return false;
    }
-   XLOGD_DEBUG("dir not found <%s>", path.c_str());
-   return false;
+   close(fd);
+   return true;
 }
 
 bool ctrlm_archive_extract(const std::string &file_path_archive, const std::string &tmp_dir_path, const std::string &archive_file_name) {
    string dest_path = tmp_dir_path + "ctrlm/" + archive_file_name + "/";
 
-   if(ctrlm_archive_extract_ble_check_dir_exists(tmp_dir_path + "ctrlm/")==false){
-      ctrlm_archive_extract_tmp_dir_make(tmp_dir_path);
-      ctrlm_archive_extract_ble_tmp_dir_make(tmp_dir_path);
+   if(!ctrlm_utils_staging_dir_make(tmp_dir_path) || !ctrlm_utils_staging_dir_make(tmp_dir_path + "ctrlm/")) {
+      XLOGD_ERROR("staging directory is not trusted, abandoning <%s>", archive_file_name.c_str());
+      return false;
    }
 
    errno = 0;
    if(0 != mkdir(dest_path.c_str(), S_IRWXU | S_IRWXG)){
       int errsv = errno;
       XLOGD_ERROR("Failed to mkdir, mkdir error (%s)", strerror(errsv));
+      return false;
+   }
+   if(!ctrlm_utils_staging_dir_make(dest_path)) {
       return false;
    }
 

@@ -180,7 +180,7 @@ void ctrlm_sm_term(bool unlink) {
       g_ctrlm_sm.mmap = NULL;
    }
 
-   if(g_ctrlm_sm.fd > 0) {
+   if(g_ctrlm_sm.fd >= 0) {
       errno = 0;
       if(close(g_ctrlm_sm.fd) < 0) {
          int errsv = errno;

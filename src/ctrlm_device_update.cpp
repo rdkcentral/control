@@ -126,6 +126,7 @@ typedef struct {
    ctrlm_rf4ce_device_update_audio_theme_t audio_theme;
    guint32                                 reader_count;
    gboolean                                type_z;
+   gboolean                                available; // false once the archive is deleted or the image is re-registered
 } ctrlm_device_update_rf4ce_image_info_t;
 
 typedef struct {
@@ -230,7 +231,7 @@ static bool     ctrlm_device_update_tmp_dir_make();
 static void     ctrlm_device_update_tmp_dir_remove();
 static bool     ctrlm_device_update_rf4ce_tmp_dir_make();
 static void     ctrlm_device_update_rf4ce_tmp_dir_remove();
-static bool     ctrlm_device_update_rf4ce_archive_extract(string file_path_archive, string dir_name);
+static bool     ctrlm_device_update_rf4ce_archive_extract(const string &file_path_archive, const string &dir_name);
 static void     ctrlm_device_update_rf4ce_archive_remove(const std::string &dir_name);
 static string   ctrlm_device_update_rf4ce_image_dir_name(guint16 image_id);
 static gboolean ctrlm_device_update_rf4ce_image_stage(ctrlm_controller_id_t controller_id, guint16 image_id, guint32 session_count, guint32 rf4ce_session_count, guint32 reader_count);
@@ -760,9 +761,6 @@ void ctrlm_device_update_process_device_dir(const std::string &update_path, cons
    }
    g_dir_close(gdir);
 
-   // resize the images vector
-   g_ctrlm_device_update.rf4ce_images->resize(g_ctrlm_device_update.rf4ce_images->size());
-
    // Clean up the temp dir
    ctrlm_device_update_rf4ce_tmp_dir_remove();
 }
@@ -842,6 +840,7 @@ void ctrlm_device_update_process_device_file(const std::string &file_path_archiv
             }
             image_info.controller_type = controller_type;
             image_info.reader_count    = 0;
+            image_info.available       = true;
 
             //XLOGD_INFO("sending announce event");
             //IARM_Result_t retval = IARM_Bus_BroadcastEvent(IARM_BUS_DEVICE_UPDATE_NAME, (IARM_EventId_t) IARM_BUS_DEVICE_UPDATE_EVENT_ANNOUNCE, (void *) &myData, sizeof(_IARM_Bus_DeviceUpdate_Announce_t));
@@ -853,9 +852,30 @@ void ctrlm_device_update_process_device_file(const std::string &file_path_archiv
 
             XLOGD_INFO("Storing image info");
 
+            DEVICE_UPDATE_MUTEX_LOCK();
             if(image_id == NULL) {
-               image_info.id = g_ctrlm_device_update.rf4ce_images->size();
-               g_ctrlm_device_update.rf4ce_images->insert(g_ctrlm_device_update.rf4ce_images->end(), image_info);
+               // Registering the same image again (same archive, device, type and theme) replaces its earlier entry and
+               // keeps its id.  An entry that a download is still reading stays as it is but is no longer offered.
+               std::vector<ctrlm_device_update_rf4ce_image_info_t> &images = *g_ctrlm_device_update.rf4ce_images;
+               size_t reuse_index = images.size();
+               for(size_t index = 0; index < images.size(); index++) {
+                  ctrlm_device_update_rf4ce_image_info_t &existing = images[index];
+                  if(existing.file_path_archive == image_info.file_path_archive && existing.device_name == image_info.device_name &&
+                     existing.image_type        == image_info.image_type        && existing.audio_theme == image_info.audio_theme) {
+                     if(reuse_index == images.size() && existing.reader_count == 0) {
+                        reuse_index = index;
+                     } else {
+                        existing.available = false;
+                     }
+                  }
+               }
+               image_info.id = reuse_index;
+               if(reuse_index == images.size()) {
+                  images.insert(images.end(), image_info);
+               } else {
+                  XLOGD_INFO("replacing earlier registration of image id %u", image_info.id);
+                  images[reuse_index] = image_info;
+               }
             } else { // use specified image id
                image_info.id = *image_id;
 
@@ -865,6 +885,7 @@ void ctrlm_device_update_process_device_file(const std::string &file_path_archiv
 
                g_ctrlm_device_update.rf4ce_images->at(image_info.id) = image_info;
             }
+            DEVICE_UPDATE_MUTEX_UNLOCK();
 
             version_software_t version_bug = {XR15_DEVICE_UPDATE_BUG_FIRMWARE_MAJOR, XR15_DEVICE_UPDATE_BUG_FIRMWARE_MINOR, XR15_DEVICE_UPDATE_BUG_FIRMWARE_REVISION, XR15_DEVICE_UPDATE_BUG_FIRMWARE_PATCH};
             if(RF4CE_CONTROLLER_TYPE_XR15 == controller_type && ctrlm_device_update_rf4ce_is_software_version_min_met(image_info.version_software, version_bug)) {
@@ -1097,7 +1118,7 @@ void ctrlm_device_update_rf4ce_tmp_dir_remove() {
 // Extracts the archive into its own freshly created directory rf4ce/<dir_name>/ inside the trusted staging tree.
 // On any failure, including a directory that already exists, nothing from the archive may be used and whatever
 // was written is removed.
-bool ctrlm_device_update_rf4ce_archive_extract(string file_path_archive, string dir_name) {
+bool ctrlm_device_update_rf4ce_archive_extract(const string &file_path_archive, const string &dir_name) {
    string dir = g_ctrlm_device_update.prefs.temp_file_path + "rf4ce/" + dir_name + "/";
    if(!ctrlm_device_update_tmp_dir_make() || !ctrlm_device_update_rf4ce_tmp_dir_make()) {
       XLOGD_ERROR("staging directory is not trusted, abandoning <%s>", file_path_archive.c_str());
@@ -1156,6 +1177,9 @@ gboolean ctrlm_device_update_rf4ce_is_image_available(ctrlm_rf4ce_device_update_
    if((image_type == RF4CE_DEVICE_UPDATE_IMAGE_TYPE_AUDIO_DATA_1) && (audio_theme < RF4CE_DEVICE_UPDATE_AUDIO_THEME_INVALID)) {
       // User has set an audio theme.  Find the image and set a force update
       for(vector<ctrlm_device_update_rf4ce_image_info_t>::iterator it = g_ctrlm_device_update.rf4ce_images->begin(); it < g_ctrlm_device_update.rf4ce_images->end(); it++) {
+         if(!it->available) {
+            continue;
+         }
          if(ctrlm_is_rf4ce_enabled()) {
             XLOGD_INFO("Checking for audio theme image type <%s> controller_type <%s>  hw ver min <%u.%u.%u.%u> bldr ver min <%u.%u.%u.%u> sw ver <%u.%u.%u.%u>", ctrlm_rf4ce_device_update_image_type_str(it->image_type), ctrlm_rf4ce_controller_type_str(it->controller_type), it->version_hardware_min.manufacturer, it->version_hardware_min.model, it->version_hardware_min.hw_revision, it->version_hardware_min.lot_code,
                it->version_bootloader_min.major, it->version_bootloader_min.minor, it->version_bootloader_min.revision, it->version_bootloader_min.patch, it->version_software.major, it->version_software.minor, it->version_software.revision, it->version_software.patch);
@@ -1186,6 +1210,9 @@ gboolean ctrlm_device_update_rf4ce_is_image_available(ctrlm_rf4ce_device_update_
 
    // Check for a newer version of image for this controller type
    for(vector<ctrlm_device_update_rf4ce_image_info_t>::iterator it = g_ctrlm_device_update.rf4ce_images->begin(); it < g_ctrlm_device_update.rf4ce_images->end(); it++) {
+      if(!it->available) {
+         continue;
+      }
       if(ctrlm_is_rf4ce_enabled()) {
          XLOGD_INFO("Checking image type <%s> theme <%s> controller_type <%s>  hw ver min <%u.%u.%u.%u> bldr ver min <%u.%u.%u.%u> sw ver <%u.%u.%u.%u> force <%s> type z <%s>", ctrlm_rf4ce_device_update_image_type_str(it->image_type), ctrlm_rf4ce_device_update_audio_theme_str(it->audio_theme), ctrlm_rf4ce_controller_type_str(it->controller_type), it->version_hardware_min.manufacturer, it->version_hardware_min.model, it->version_hardware_min.hw_revision, it->version_hardware_min.lot_code, it->version_bootloader_min.major, it->version_bootloader_min.minor, it->version_bootloader_min.revision, it->version_bootloader_min.patch, it->version_software.major, it->version_software.minor, it->version_software.revision, it->version_software.patch, it->force_update ? "YES" : "NO", it->type_z ? "YES" : "NO");
       }
@@ -2337,6 +2364,28 @@ void ctrlm_device_update_check_for_update_file_delete(ctrlm_device_update_image_
 
    ctrlm_main_queue_msg_push(msg);
 
+}
+
+void ctrlm_device_update_rf4ce_archive_retire(const char *file_path_archive) {
+   if(file_path_archive == NULL || file_path_archive[0] == '\0') {
+      XLOGD_ERROR("invalid archive path");
+      return;
+   }
+   DEVICE_UPDATE_MUTEX_LOCK();
+   for(vector<ctrlm_device_update_rf4ce_image_info_t>::iterator it = g_ctrlm_device_update.rf4ce_images->begin(); it != g_ctrlm_device_update.rf4ce_images->end(); it++) {
+      if(it->available && it->file_path_archive == file_path_archive) {
+         XLOGD_INFO("no longer offering image id %u <%s>", it->id, it->device_name.c_str());
+         it->available = false;
+      }
+   }
+   errno = 0;
+   if(0 != remove(file_path_archive)) {
+      int errsv = errno;
+      XLOGD_ERROR("unable to delete update file <%s> <%s>", file_path_archive, strerror(errsv));
+   } else {
+      XLOGD_INFO("deleted update file <%s>", file_path_archive);
+   }
+   DEVICE_UPDATE_MUTEX_UNLOCK();
 }
 
 void ctrlm_device_update_timeout_update_activity(ctrlm_network_id_t network_id, ctrlm_controller_id_t controller_id, guint timeout_value) {

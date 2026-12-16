@@ -1879,11 +1879,18 @@ bool ctrlm_utils_staging_dir_make(const std::string &path_in) {
       }
       int  fd      = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
       bool trusted = (fd >= 0 && ctrlm_utils_dir_fd_trusted(fd, false));
+      struct stat st;
+      bool shared  = (!trusted && fd >= 0 && 0 == fstat(fd, &st) && (st.st_mode & S_ISVTX));
       if(fd >= 0) {
          close(fd);
       }
       if(trusted) {
          return(true);
+      }
+      if(shared) {
+         // A shared directory such as /tmp must never be emptied to make it a staging directory
+         XLOGD_ERROR("staging dir <%s> is a shared directory, refusing to use or remove it", path.c_str());
+         return(false);
       }
       if(attempt == 0) {
          // Not a directory ctrlm owns (e.g. a symlink or another user's directory): remove it without following links
@@ -2104,7 +2111,9 @@ bool ctrlm_archive_extract(const std::string &file_path_archive, const std::stri
    }
    if(!ctrlm_utils_staging_dir_make(dest_path) || true != ctrlm_tar_archive_extract(file_path_archive, dest_path)) {
       XLOGD_WARN("Failed to extract the archive due to ctrlm_tar_archive_extract call error");
-      ctrlm_utils_rm_rf(dest_path);
+      if(!ctrlm_utils_rm_rf(dest_path)) {
+         XLOGD_ERROR("Failed to remove partial extraction output <%s>", dest_path.c_str());
+      }
       return false;
    }
    return true;

@@ -119,6 +119,8 @@ gboolean ctrlm_device_update_process_xconf_update(std::string fileLocation);
 device_update_check_locations_t ctrlm_device_update_check_locations_get(void);
 const char * ctrlm_device_update_get_xconf_path(void);
 void ctrlm_device_update_check_for_update_file_delete(ctrlm_device_update_image_id_t image_id, ctrlm_controller_id_t controller_id, ctrlm_network_id_t network_it);
+// Stops offering every RF4CE image registered from this archive, then deletes the archive file.
+void ctrlm_device_update_rf4ce_archive_retire(const char *file_path_archive);
 void     ctrlm_device_update_timeout_update_activity(ctrlm_network_id_t network_id, ctrlm_controller_id_t controller_id, guint timeout_value = CTRLM_DEVICE_UPDATE_USE_DEFAULT_TIMEOUT);
 gboolean ctrlm_device_update_rf4ce_is_software_version_higher(version_software_t current, version_software_t proposed);
 gboolean ctrlm_device_update_rf4ce_is_software_version_min_met(version_software_t current, version_software_t minimum);

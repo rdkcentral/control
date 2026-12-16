@@ -2106,9 +2106,7 @@ void ctrlm_obj_network_rf4ce_t::check_if_update_file_still_needed(ctrlm_main_que
    }
    if(file_is_needed==false){
       XLOGD_INFO("update file not needed so deleting %s",msg->file_path_archive);
-      if(!remove((const char *)msg->file_path_archive)) {
-          XLOGD_INFO("file path archieve not removed ");
-      }  //CID:84920 - Checked return
+      ctrlm_device_update_rf4ce_archive_retire(msg->file_path_archive);
    }else{
       XLOGD_INFO("update file needed keeping %s",msg->file_path_archive);
    }

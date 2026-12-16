@@ -2086,6 +2086,10 @@ bool ctrlm_archive_extract_ble_check_dir_exists(const std::string &path){
 }
 
 bool ctrlm_archive_extract(const std::string &file_path_archive, const std::string &tmp_dir_path, const std::string &archive_file_name) {
+   if(!ctrlm_utils_is_bare_filename(archive_file_name)) {
+      XLOGD_ERROR("invalid archive name <%s>, abandoning <%s>", archive_file_name.c_str(), file_path_archive.c_str());
+      return false;
+   }
    string dest_path = tmp_dir_path + "ctrlm/" + archive_file_name + "/";
 
    if(!ctrlm_utils_staging_dir_make(tmp_dir_path) || !ctrlm_utils_staging_dir_make(tmp_dir_path + "ctrlm/")) {

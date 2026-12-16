@@ -1119,6 +1119,10 @@ void ctrlm_device_update_rf4ce_tmp_dir_remove() {
 // On any failure, including a directory that already exists, nothing from the archive may be used and whatever
 // was written is removed.
 bool ctrlm_device_update_rf4ce_archive_extract(const string &file_path_archive, const string &dir_name) {
+   if(!ctrlm_utils_is_bare_filename(dir_name)) {
+      XLOGD_ERROR("invalid archive name <%s>, abandoning <%s>", dir_name.c_str(), file_path_archive.c_str());
+      return(false);
+   }
    string dir = g_ctrlm_device_update.prefs.temp_file_path + "rf4ce/" + dir_name + "/";
    if(!ctrlm_device_update_tmp_dir_make() || !ctrlm_device_update_rf4ce_tmp_dir_make()) {
       XLOGD_ERROR("staging directory is not trusted, abandoning <%s>", file_path_archive.c_str());
@@ -1149,6 +1153,10 @@ string ctrlm_device_update_rf4ce_image_dir_name(guint16 image_id) {
 }
 
 void ctrlm_device_update_rf4ce_archive_remove(const std::string &dir_name) {
+   if(!ctrlm_utils_is_bare_filename(dir_name)) {
+      XLOGD_ERROR("invalid archive name <%s>, not removing", dir_name.c_str());
+      return;
+   }
    std::string dir = g_ctrlm_device_update.prefs.temp_file_path + "rf4ce/" + dir_name + "/";
    XLOGD_INFO("<%s> <%s>", dir_name.c_str(), dir.c_str());
    if( true != ctrlm_utils_rm_rf(dir) ) {

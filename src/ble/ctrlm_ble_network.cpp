@@ -1315,6 +1315,10 @@ static bool ctrlm_ble_parse_upgrade_image_info(const std::string &filename, ctrl
       XLOGD_ERROR("Missing File Name");
       return false;
    }
+   if(!ctrlm_utils_is_bare_filename(image_info.image_filename)) {
+      XLOGD_ERROR("Invalid File Name <%s>", image_info.image_filename.c_str());
+      return false;
+   }
 
    /////////////////////////////////////////////////////////////
    // Optional parameters in firmware image metadata file
@@ -1523,10 +1527,8 @@ void ctrlm_obj_network_ble_t::req_process_network_managed_upgrade(void *data, in
 
       string dest_path = string(dqm->temp_dir_path) + "ctrlm/" + archive_file_name;
 
-      if (ctrlm_file_exists(dest_path.c_str())) {
-         XLOGD_INFO("dest_path <%s> already exists, removing it...", dest_path.c_str());
-         ctrlm_archive_remove(dest_path);
-      }
+      // ctrlm_archive_extract checks the staging tree before replacing any earlier extraction or cleaning up a
+      // failed one; nothing is removed here so that an untrusted path is never traversed
       if (ctrlm_archive_extract(archive_file_path, dqm->temp_dir_path, archive_file_name)) {
          //extract metadata from image.xml
          ctrlm_ble_upgrade_image_info_t image_info;
@@ -1535,6 +1537,8 @@ void ctrlm_obj_network_ble_t::req_process_network_managed_upgrade(void *data, in
          if (ctrlm_ble_parse_upgrade_image_info(image_xml_filename, image_info)) {
             addUpgradeImage(image_info);
          }
+      } else {
+         XLOGD_ERROR("Failed to extract <%s>, discarding it", archive_file_path.c_str());
       }
 
       // Allocate a message and send it to Control Manager's queue
@@ -2110,6 +2114,10 @@ void ctrlm_obj_network_ble_t::ind_process_rcu_status(void *data, int size) {
                   schedule_status_event();
                   break;
                case CTRLM_HAL_BLE_PROPERTY_WAKEUP_CUSTOM_LIST:
+                  if (dqm->rcu_data.wakeup_custom_list_size < 0 || dqm->rcu_data.wakeup_custom_list_size > CTRLM_WAKEUP_CONFIG_LIST_MAX_SIZE) {
+                     XLOGD_ERROR("Controller <%s> invalid wakeup custom list size <%d>, ignoring", controller->ieee_address_get().to_string().c_str(), dqm->rcu_data.wakeup_custom_list_size);
+                     break;
+                  }
                   controller->setWakeupCustomList(dqm->rcu_data.wakeup_custom_list, dqm->rcu_data.wakeup_custom_list_size);
                   XLOGD_INFO("Controller <%s> notified wakeup custom list = <%s>", controller->ieee_address_get().to_string().c_str(), controller->wakeupCustomListToString().c_str());
                   schedule_status_print();

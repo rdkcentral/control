@@ -47,8 +47,9 @@ void ctrlm_obj_controller_rf4ce_t::rf4ce_rib_get_controller(ctrlm_timestamp_t ti
 
 void ctrlm_obj_controller_rf4ce_t::rf4ce_rib_get(gboolean target, ctrlm_timestamp_t timestamp, ctrlm_rf4ce_rib_attr_id_t identifier, guchar index, guchar length, guchar *data_len, guchar *data) {
    ctrlm_rf4ce_rib_rsp_status_t status = CTRLM_RF4CE_RIB_RSP_STATUS_UNSUPPORTED_ATTRIBUTE;
-   size_t value_length = length;
-   guchar response[5 + CTRLM_HAL_RF4CE_CONST_MAX_RIB_ATTRIBUTE_SIZE];
+   // The requested length comes from the remote (0-255); never offer more than the attribute area holds
+   size_t value_length = MIN((size_t)length, (size_t)CTRLM_HAL_RF4CE_CONST_MAX_RIB_ATTRIBUTE_SIZE);
+   guchar response[5 + CTRLM_HAL_RF4CE_CONST_MAX_RIB_ATTRIBUTE_SIZE] = {0};
    guchar *data_buf;
    ctrlm_rf4ce_rib_t::status rib_status;
 
@@ -473,6 +474,11 @@ void ctrlm_obj_controller_rf4ce_t::rf4ce_rib_get(gboolean target, ctrlm_timestam
             }
          }
       }
+   }
+
+   if(value_length > CTRLM_HAL_RF4CE_CONST_MAX_RIB_ATTRIBUTE_SIZE) {
+      XLOGD_ERROR("(%u, %u) RIB read <%02x, %02x> length %zu exceeds max, truncating", network_id_get(), controller_id_get(), identifier, index, value_length);
+      value_length = CTRLM_HAL_RF4CE_CONST_MAX_RIB_ATTRIBUTE_SIZE;
    }
 
    if(target) {
